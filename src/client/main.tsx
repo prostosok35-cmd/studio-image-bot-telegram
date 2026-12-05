@@ -1,17 +1,30 @@
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Session } from '../shared/types'
-import { getExportName, getOutputSize, type OutputFormat } from './upscale'
+import { imageKinds, models, modelFor, renderCanvas, type ImageKind } from './engine'
+import { addHistory, HISTORY_LIMIT, loadHistory, type HistoryItem } from './history'
+import { getExportName, planUpscale, type OutputFormat } from './upscale'
 import './style.css'
 
-async function request<T>(url: string): Promise<T> {
-  const response = await fetch(url)
+type TelegramWebApp = {
+  initData?: string
+  ready?: () => void
+  expand?: () => void
+  platform?: string
+  BackButton?: { show: () => void; hide: () => void; onClick: (fn: () => void) => void }
+}
+declare global {
+  interface Window {
+    Telegram?: { WebApp?: TelegramWebApp }
+  }
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(url, { credentials: 'same-origin', ...init })
   const body = (await response.json().catch(() => ({}))) as T & { error?: string }
   if (!response.ok) throw new Error(body.error || 'Не удалось загрузить профиль')
   return body
 }
-
-const HISTORY_LIMIT = 20
 
 const tabs = [
   { id: 'home', label: 'Главная', icon: 'home' },
@@ -37,20 +50,6 @@ type IconName =
   | 'check'
   | 'upload'
   | 'download'
-
-type HistoryItem = {
-  id: string
-  name: string
-  date: string
-  sourceWidth: number
-  sourceHeight: number
-  resultWidth: number
-  resultHeight: number
-  scale: number
-  format: string
-}
-
-const HISTORY_KEY = 'noyume-local-history'
 
 const iconPaths: Record<IconName, string> = {
   home: 'M4 10.5 12 4l8 6.5V20H4z',
@@ -81,25 +80,18 @@ function formatLabel(format: OutputFormat) {
   return format === 'image/png' ? 'PNG' : format === 'image/jpeg' ? 'JPG' : 'WebP'
 }
 
-function loadHistory(): HistoryItem[] {
-  try {
-    const value = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]') as unknown
-    return Array.isArray(value) ? (value.slice(0, HISTORY_LIMIT) as HistoryItem[]) : []
-  } catch {
-    return []
-  }
-}
-
 function App() {
   const [session, setSession] = useState<Session | null>(null)
+  const [signInError, setSignInError] = useState('')
   const [activeTab, setActiveTab] = useState<Tab>('home')
   const [image, setImage] = useState<File | null>(null)
   const [preview, setPreview] = useState('')
   const [result, setResult] = useState('')
   const [sourceSize, setSourceSize] = useState({ width: 0, height: 0 })
   const [resultSize, setResultSize] = useState({ width: 0, height: 0 })
+  const [resultEngine, setResultEngine] = useState('')
   const [scale, setScale] = useState<2 | 4>(2)
-  const [kind, setKind] = useState('Anime')
+  const [kind, setKind] = useState<ImageKind>('Anime')
   const [format, setFormat] = useState<OutputFormat>('image/png')
   const [quality, setQuality] = useState(0.92)
   const [history, setHistory] = useState<HistoryItem[]>([])
@@ -108,13 +100,45 @@ function App() {
   const inputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<HTMLElement>(null)
 
+  // Telegram launches the app with signed initData; the server verifies it and
+  // answers with an HttpOnly cookie. A plain browser simply stays signed out.
   useEffect(() => {
     let live = true
-    void request<Session>('/api/session')
-      .then((value) => live && setSession(value))
-      .catch((reason: unknown) => live && setError(reason instanceof Error ? reason.message : 'Ошибка загрузки'))
-    setHistory(loadHistory())
-    return () => { live = false }
+    const telegram = window.Telegram?.WebApp
+    telegram?.ready?.()
+    telegram?.expand?.()
+
+    async function start() {
+      if (telegram?.initData) {
+        try {
+          await request<{ user: unknown }>('/api/auth/telegram', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ initData: telegram.initData }),
+          })
+        } catch (reason: unknown) {
+          if (live)
+            setSignInError(
+              reason instanceof Error ? reason.message : 'Не удалось проверить Telegram',
+            )
+        }
+      }
+      try {
+        const value = await request<Session>('/api/session')
+        if (live) setSession(value)
+      } catch (reason: unknown) {
+        if (live)
+          setError(
+            reason instanceof Error ? reason.message : 'Ошибка загрузки',
+          )
+      }
+    }
+
+    void start()
+    void loadHistory().then((items) => live && setHistory(items))
+    return () => {
+      live = false
+    }
   }, [])
 
   useEffect(() => {
@@ -125,12 +149,13 @@ function App() {
     }
     const url = URL.createObjectURL(image)
     setPreview(url)
-    const imageElement = new Image()
-    imageElement.onload = () => setSourceSize({ width: imageElement.naturalWidth, height: imageElement.naturalHeight })
-    imageElement.src = url
+    const element = new Image()
+    element.onload = () =>
+      setSourceSize({ width: element.naturalWidth, height: element.naturalHeight })
+    element.src = url
     return () => {
       URL.revokeObjectURL(url)
-      imageElement.onload = null
+      element.onload = null
     }
   }, [image])
 
@@ -138,9 +163,21 @@ function App() {
     if (result) URL.revokeObjectURL(result)
   }, [result])
 
+  // The Telegram back button mirrors the in-app tabs.
+  useEffect(() => {
+    const back = window.Telegram?.WebApp?.BackButton
+    if (!back) return
+    if (activeTab === 'home') back.hide()
+    else back.show()
+    back.onClick(() => setActiveTab('home'))
+  }, [activeTab])
+
   function chooseFile(file?: File) {
     if (!file) return
-    if (!file.type.startsWith('image/')) { setError('Выберите файл изображения'); return }
+    if (!file.type.startsWith('image/')) {
+      setError('Выберите файл изображения')
+      return
+    }
     setError('')
     setResult('')
     setImage(file)
@@ -150,44 +187,54 @@ function App() {
     if (!image || processing) return
     setProcessing(true)
     setError('')
+    const sourceUrl = URL.createObjectURL(image)
     try {
-      const sourceUrl = URL.createObjectURL(image)
       const source = new Image()
       source.src = sourceUrl
       await source.decode()
-      const { width, height } = getOutputSize({ width: source.naturalWidth, height: source.naturalHeight }, scale)
-      const canvas = document.createElement('canvas')
-      canvas.width = width
-      canvas.height = height
-      const context = canvas.getContext('2d')
-      if (!context) throw new Error('Браузер не поддерживает локальную обработку')
-      context.imageSmoothingEnabled = true
-      context.imageSmoothingQuality = 'high'
-      context.drawImage(source, 0, 0, width, height)
-      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, format, quality))
-      URL.revokeObjectURL(sourceUrl)
-      if (!blob) throw new Error('Не удалось создать результат')
+      const sourcePixels = {
+        width: source.naturalWidth,
+        height: source.naturalHeight,
+      }
+      const plan = planUpscale(sourcePixels, scale)
+      if (!plan.allowed) throw new Error(plan.reason)
+
+      const model = modelFor(kind)
+      const rendered = await renderCanvas({
+        source,
+        width: plan.size.width,
+        height: plan.size.height,
+        format,
+        quality,
+      })
       if (result) URL.revokeObjectURL(result)
-      const resultUrl = URL.createObjectURL(blob)
-      setResult(resultUrl)
-      setResultSize({ width, height })
+      setResult(URL.createObjectURL(rendered.blob))
+      setResultSize({ width: rendered.width, height: rendered.height })
+      setResultEngine(model.name)
+
       const item: HistoryItem = {
         id: crypto.randomUUID(),
         name: image.name,
         date: new Date().toISOString(),
-        sourceWidth: source.naturalWidth,
-        sourceHeight: source.naturalHeight,
-        resultWidth: width,
-        resultHeight: height,
+        sourceWidth: sourcePixels.width,
+        sourceHeight: sourcePixels.height,
+        resultWidth: rendered.width,
+        resultHeight: rendered.height,
         scale,
         format: formatLabel(format),
+        engine: rendered.engine,
+        modelKind: model.name,
       }
-      const nextHistory = [item, ...history].slice(0, HISTORY_LIMIT)
-      setHistory(nextHistory)
-      localStorage.setItem(HISTORY_KEY, JSON.stringify(nextHistory))
+      setHistory((current) => [item, ...current].slice(0, HISTORY_LIMIT))
+      await addHistory(item).catch(() => undefined)
     } catch (reason: unknown) {
-      setError(reason instanceof Error ? reason.message : 'Не удалось обработать изображение')
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : 'Не удалось обработать изображение',
+      )
     } finally {
+      URL.revokeObjectURL(sourceUrl)
       setProcessing(false)
     }
   }
@@ -200,18 +247,22 @@ function App() {
     link.click()
   }
 
-  const displayName = session?.user?.name || session?.user?.email?.split('@')[0] || 'гость'
+  const displayName =
+    session?.user?.firstName || session?.user?.username || 'гость'
   const historyShare = Math.round((history.length / HISTORY_LIMIT) * 100)
-  const pageTitle = activeTab === 'home' ? 'Студия' : tabs.find((tab) => tab.id === activeTab)?.label
+  const pageTitle =
+    activeTab === 'home' ? 'Студия' : tabs.find((tab) => tab.id === activeTab)?.label
+  const model = modelFor(kind)
+  const signedIn = Boolean(session?.user)
 
   return (
     <div className="app-shell" id="top">
       <div className="app-stars" aria-hidden="true" />
 
       <header className="app-top">
-        <a className="brand" href="#top" onClick={() => setActiveTab('home')} aria-label="NoYume Studio — главная">
+        <a className="brand" href="#top" onClick={() => setActiveTab('home')} aria-label="NoYume Upscale — главная">
           <span className="brand-mark">N</span>
-          <span className="brand-text">NoYume<span>Studio</span></span>
+          <span className="brand-text">NoYume<span>Upscale</span></span>
         </a>
         <div className="top-actions">
           <button className="icon-button" type="button" aria-label="Уведомления" disabled>
@@ -227,13 +278,16 @@ function App() {
 
       <main className="main">
         {error && <p role="alert" className="error-banner">{error}</p>}
+        {signInError && activeTab === 'profile' && (
+          <p role="alert" className="error-banner">{signInError}</p>
+        )}
 
         {activeTab === 'home' && (
           <>
             <section className="greeting">
               <h1>
                 Добро пожаловать
-                <br />в <em>NoYume Studio</em>!
+                <br />в <em>NoYume Upscale</em>!
               </h1>
               <span className="tier"><Icon name="spark" /> Free</span>
             </section>
@@ -259,9 +313,9 @@ function App() {
               <h2 id="sub-title" className="sub-title"><span className="sub-icon">✦</span> Бесплатный</h2>
               <div className="stats">
                 <div className="stat">
-                  <span className="stat-label"><Icon name="spark" /> ОБРАБОТКИ</span>
-                  <b>Без лимита</b>
-                  <small>на этом устройстве</small>
+                  <span className="stat-label"><Icon name="spark" /> ДВИЖОК</span>
+                  <b>Canvas</b>
+                  <small>AI-модель не подключена</small>
                 </div>
                 <div className="stat">
                   <span className="stat-label"><Icon name="image" /> ФОРМАТЫ</span>
@@ -315,16 +369,20 @@ function App() {
 
             <section className="card settings-card">
               <div className="setting-label">
-                <span>ТИП ИЗОБРАЖЕНИЯ</span>
-                <small>Выберите подходящий режим</small>
+                <span>ПРЕСЕТ МОДЕЛИ</span>
+                <small>Пока используется Canvas, пресет выбирает будущую AI-модель</small>
               </div>
               <div className="choice-row">
-                {['Anime', 'AI Art', 'Photo', 'General'].map((item) => (
+                {imageKinds.map((item) => (
                   <button key={item} className={`choice ${kind === item ? 'selected' : ''}`} type="button" onClick={() => setKind(item)}>
                     {item}
                   </button>
                 ))}
               </div>
+              <p className="engine-note">
+                Движок сейчас: Canvas. Пресету «{kind}» соответствует {model.name}
+                {model.status === 'planned' ? ' — модель ещё не подключена.' : '.'}
+              </p>
 
               <div className="setting-divider" />
 
@@ -360,7 +418,7 @@ function App() {
               </div>
 
               <button className="button button-primary block process-button" type="button" disabled={!image || processing} onClick={() => void processImage()}>
-                <Icon name="spark" /> {processing ? 'Обрабатываем локально…' : 'Улучшить изображение'}
+                <Icon name="spark" /> {processing ? 'Обрабатываем локально…' : 'Увеличить изображение'}
               </button>
               {!image && <p className="button-hint">Сначала выберите изображение</p>}
             </section>
@@ -386,7 +444,9 @@ function App() {
                     <figcaption>{scale}× · {resultSize.width} × {resultSize.height}</figcaption>
                   </figure>
                 </div>
-                <p className="result-note">Базовое локальное масштабирование Canvas. AI-модели ONNX будут подключены отдельным этапом.</p>
+                <p className="result-note">
+                  Движок: {resultEngine || 'Canvas'}. Это интерполяция браузера, а не нейросетевое восстановление деталей — AI-движок подключается следующим этапом.
+                </p>
               </section>
             )}
 
@@ -403,7 +463,7 @@ function App() {
                 <span style={{ width: `${historyShare}%` }} />
               </div>
               <div className="meta-row">
-                <span>Локальное хранилище</span>
+                <span>IndexedDB на устройстве</span>
                 <span>{HISTORY_LIMIT} записей максимум</span>
               </div>
               <button className="button button-ghost block" type="button" onClick={() => setActiveTab('history')}>
@@ -425,8 +485,8 @@ function App() {
           <section className="card panel">
             <span className="card-icon"><Icon name="spark" /></span>
             <span className="kicker">ИНСТРУМЕНТЫ</span>
-            <h2 className="panel-title">Локальная студия</h2>
-            <p>Upscale, конвертация и сжатие выполняются прямо в браузере. Для начала выберите изображение на главной.</p>
+            <h2 className="panel-title">Upscale Studio</h2>
+            <p>Сейчас в студии один инструмент — локальное увеличение 2× и 4×. Сжатие, удаление фона и шумоподавление появятся после того, как заработает AI-движок.</p>
             <button className="button button-ghost" type="button" onClick={() => setActiveTab('home')}>
               Открыть студию <Icon name="arrow" />
             </button>
@@ -437,23 +497,24 @@ function App() {
           <section className="card panel">
             <span className="card-icon"><Icon name="layers" /></span>
             <span className="kicker">БИБЛИОТЕКА МОДЕЛЕЙ</span>
-            <h2 className="panel-title">AI-модели</h2>
-            <p>Каталог подготовлен под загрузку моделей по запросу. Пока доступен безопасный Canvas fallback без отправки изображений.</p>
-            <div className="model-row">
-              <span className="model-icon">✧</span>
-              <div><b>Real-CUGAN</b><small>Аниме и иллюстрации · ONNX / WebGPU</small></div>
-              <span className="coming-chip">ПЛАН</span>
-            </div>
-            <div className="model-row">
-              <span className="model-icon">◉</span>
-              <div><b>Real-ESRGAN</b><small>Фотографии и AI-art · ONNX / WASM</small></div>
-              <span className="coming-chip">ПЛАН</span>
-            </div>
-            <div className="model-row">
-              <span className="model-icon">◎</span>
-              <div><b>waifu2x</b><small>Аниме и шумоподавление · совместимость проверяется</small></div>
-              <span className="coming-chip">ПЛАН</span>
-            </div>
+            <h2 className="panel-title">Движки и модели</h2>
+            <p>Работает только Canvas. AI-модели показаны без весов: загрузка, проверка целостности и удаление появятся вместе с ONNX Runtime.</p>
+            {models.map((item) => (
+              <div className="model-row" key={item.id}>
+                <span className="model-icon">{item.status === 'ready' ? '✧' : '◇'}</span>
+                <div>
+                  <b>{item.name}</b>
+                  <small>{item.description}</small>
+                  <small className="model-meta">
+                    Движок: {item.engine} · Вес: {item.sizeLabel} · Пресеты:{' '}
+                    {item.kinds.join(', ')}
+                  </small>
+                </div>
+                <span className={`coming-chip ${item.status === 'ready' ? 'is-ready' : ''}`}>
+                  {item.status === 'ready' ? 'РАБОТАЕТ' : 'НЕ ПОДКЛЮЧЕНА'}
+                </span>
+              </div>
+            ))}
           </section>
         )}
 
@@ -468,7 +529,10 @@ function App() {
                   <div className="history-item" key={item.id}>
                     <div>
                       <b>{item.name}</b>
-                      <small>{item.sourceWidth} × {item.sourceHeight} → {item.resultWidth} × {item.resultHeight} · {item.scale}× · {item.format}</small>
+                      <small>
+                        {item.sourceWidth} × {item.sourceHeight} → {item.resultWidth} × {item.resultHeight} · {item.scale}× · {item.format}
+                        {item.modelKind || item.engine ? ` · ${item.modelKind || item.engine}` : ''}
+                      </small>
                     </div>
                     <time>{new Date(item.date).toLocaleDateString('ru-RU')}</time>
                   </div>
@@ -490,23 +554,40 @@ function App() {
         {activeTab === 'profile' && (
           <section className="card panel">
             <span className="card-icon"><Icon name="user" /></span>
-            <span className="kicker">АККАУНТ И ПОДПИСКА</span>
+            <span className="kicker">АККАУНТ</span>
             <h2 className="panel-title">Ваш профиль</h2>
-            <div className="profile-row"><span>Аккаунт Telegram</span><b>{session?.user?.name || session?.user?.email || 'Гость'}</b></div>
-            <div className="profile-row"><span>Текущий тариф</span><b className="free-label">Free</b></div>
+            <div className="profile-row">
+              <span>Аккаунт Telegram</span>
+              <b>
+                {signedIn
+                  ? session?.user?.username
+                    ? `@${session.user.username}`
+                    : session?.user?.firstName
+                  : 'Не привязан'}
+              </b>
+            </div>
+            {signedIn && (
+              <div className="profile-row">
+                <span>Telegram ID</span>
+                <b>{session?.user?.id}</b>
+              </div>
+            )}
+            <div className="profile-row"><span>Движок</span><b>Canvas</b></div>
             <div className="profile-row"><span>Обработка</span><b>На устройстве</b></div>
             <div className="profile-row"><span>Local History</span><b>{history.length} записей</b></div>
-            {session?.mode === 'freebuff' && !session.user && (
-              <a className="button button-ghost signin-link" href="/auth/freebuff/signin?returnTo=%2F">
-                Войти через Freebuff <Icon name="arrow" />
-              </a>
+            {!signedIn && (
+              <p className="profile-hint">
+                {session?.mode === 'setup'
+                  ? 'Telegram-вход ещё не настроен на сервере: добавьте BOT_TOKEN в секреты Sites.'
+                  : 'Откройте студию внутри Telegram — вход выполнится автоматически, без паролей и Freebuff-аккаунта.'}
+              </p>
             )}
-            <p className="profile-note">NoYume Upscale · Level 1</p>
+            <p className="profile-note">NoYume Upscale · Local</p>
           </section>
         )}
 
         <footer className="foot">
-          <span>NoYume Studio · {pageTitle}</span>
+          <span>NoYume Upscale · {pageTitle}</span>
           <span>{displayName}</span>
         </footer>
       </main>
