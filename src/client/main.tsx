@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import type { Session } from '../shared/types'
 import { downloadWeight, findCached, readCached, removeCached } from './ai/cache'
 import { openCugan, upscaleWithCugan, type CuganModel } from './ai/cugan'
+import { createWeightKeeper } from './ai/ensure'
 import { detectGpu, loadOrt, ORT_VERSION, type GpuInfo } from './ai/runtime'
 import { formatBytes, realCuganWeights, weightFor, type WeightSpec } from './ai/spec'
 import {
@@ -123,6 +124,12 @@ function App() {
   const inputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<HTMLElement>(null)
   const modelRef = useRef<{ key: string; model: CuganModel } | null>(null)
+  const keeperRef = useRef(
+    createWeightKeeper({
+      findCached: (id) => findCached(id),
+      download: (spec, onProgress) => downloadWeight(spec, { onProgress }),
+    }),
+  )
 
   // Telegram launches the app with signed initData; the server verifies it and
   // answers with an HttpOnly cookie. A plain browser simply stays signed out.
@@ -248,17 +255,15 @@ function App() {
       const plan = planUpscale(sourcePixels, scale)
       if (!plan.allowed) throw new Error(plan.reason)
 
-      const spec = weightFor(scale)
-      const cached = spec ? weightState[spec.id]?.state === 'cached' : false
-      const useModel = aiEnabled && Boolean(spec) && cached
+      // The chosen tool decides which model runs, so the weights follow the
+      // choice: a missing file is downloaded here, a saved one is reused.
+      const spec = aiEnabled ? weightFor(scale) : undefined
+      const weights = spec ? await loadModel(spec) : null
       let rendered: { blob: Blob; width: number; height: number }
       let engineName = engineLabels.canvas
       let engine: EngineId = 'canvas'
 
-      if (spec && useModel) {
-        const weights = await readCached(spec.id)
-        if (!weights)
-          throw new Error('Модель исчезла из кэша. Скачайте её заново в разделе «Модели».')
+      if (spec && weights) {
         const useWebGPU = backend === 'webgpu' && Boolean(gpu?.webgpu)
         const key = `${spec.id}:${useWebGPU ? 'webgpu' : 'wasm'}`
         if (modelRef.current?.key !== key) {
@@ -327,23 +332,33 @@ function App() {
     }
   }
 
-  async function downloadModel(spec: WeightSpec) {
-    setWeightState((current) => ({
-      ...current,
-      [spec.id]: { state: 'busy', progress: 0, message: 'Скачиваем…' },
-    }))
-    try {
-      await downloadWeight(spec, {
-        onProgress: (share) =>
-          setWeightState((current) => ({
+  /**
+   * Returns the weights of a model, downloading them on first use. A file that
+   * is already in Cache Storage is reused without touching the network.
+   */
+  async function loadModel(spec: WeightSpec): Promise<ArrayBuffer> {
+    setWeightState((current) =>
+      current[spec.id]?.state === 'cached'
+        ? current
+        : {
             ...current,
-            [spec.id]: {
-              state: 'busy',
-              progress: share,
-              message: `Скачиваем · ${Math.round(share * 100)}%`,
-            },
-          })),
-      })
+            [spec.id]: { state: 'busy', progress: 0, message: 'Скачиваем…' },
+          },
+    )
+    try {
+      await keeperRef.current.ensure(spec, (share) =>
+        setWeightState((current) => ({
+          ...current,
+          [spec.id]: {
+            state: 'busy',
+            progress: share,
+            message: `Скачиваем · ${Math.round(share * 100)}%`,
+          },
+        })),
+      )
+      const weights = await readCached(spec.id)
+      if (!weights)
+        throw new Error('Модель не сохранилась в кэше браузера. Попробуйте скачать ещё раз.')
       setWeightState((current) => ({
         ...current,
         [spec.id]: {
@@ -352,6 +367,7 @@ function App() {
           message: 'Размер и SHA-256 совпали, модель в кэше устройства',
         },
       }))
+      return weights
     } catch (reason: unknown) {
       modelRef.current = null
       setWeightState((current) => ({
@@ -362,7 +378,27 @@ function App() {
           message: reason instanceof Error ? reason.message : 'Не удалось скачать модель',
         },
       }))
+      throw reason
     }
+  }
+
+  /** Loading happens on its own when a tool is chosen; the library can also retry. */
+  async function downloadModel(spec: WeightSpec) {
+    try {
+      await loadModel(spec)
+      setError('')
+    } catch (reason: unknown) {
+      setError(
+        reason instanceof Error ? reason.message : 'Не удалось скачать модель',
+      )
+    }
+  }
+
+  function selectScale(value: 2 | 4) {
+    setScale(value)
+    const spec = weightFor(value)
+    if (aiEnabled && spec && weightState[spec.id]?.state !== 'cached')
+      void downloadModel(spec)
   }
 
   async function forgetModel(spec: WeightSpec) {
@@ -391,6 +427,7 @@ function App() {
   const activeCached = activeWeight
     ? weightState[activeWeight.id]?.state === 'cached'
     : false
+  const activeWeightState = activeWeight ? weightState[activeWeight.id] : undefined
   const aiActive = aiEnabled && Boolean(activeWeight) && activeCached
   const signedIn = Boolean(session?.user)
 
@@ -530,15 +567,18 @@ function App() {
                   {activeWeight
                     ? ` Пресету «${kind}» соответствует ${activeWeight.name} (${formatBytes(activeWeight.bytes)}).`
                     : ''}
-                  {activeWeight && !activeCached
-                    ? ' Модель ещё не скачана: это можно сделать в разделе «Модели».'
+                  {activeWeightState && activeWeightState.state !== 'cached'
+                    ? ` ${activeWeightState.message}.`
+                    : ''}
+                  {activeWeight && !activeCached && !activeWeightState
+                    ? ' Модель скачается автоматически при выборе масштаба.'
                     : ''}
                 </p>
                 <div className="engine-actions">
                   <button
                     className={`choice ${aiActive ? 'selected' : ''}`}
                     type="button"
-                    disabled={!activeCached}
+                    disabled={!activeWeight}
                     onClick={() => setAiEnabled((value) => !value)}
                   >
                     {aiActive ? 'AI включён' : 'AI выключен'}
@@ -576,7 +616,7 @@ function App() {
                 </div>
                 <div className="scale-options">
                   {([2, 4] as const).map((value) => (
-                    <button key={value} className={`scale-option ${scale === value ? 'selected' : ''}`} type="button" onClick={() => setScale(value)}>
+                    <button key={value} className={`scale-option ${scale === value ? 'selected' : ''}`} type="button" onClick={() => selectScale(value)}>
                       <b>{value}×</b>
                       <span>{value === 2 ? 'Быстрее' : 'Максимум'}</span>
                     </button>
@@ -603,9 +643,11 @@ function App() {
               <button className="button button-primary block process-button" type="button" disabled={!image || processing} onClick={() => void processImage()}>
                 <Icon name="spark" />{' '}
                 {processing
-                  ? aiProgress
-                    ? `Обрабатываем локально… ${Math.round(aiProgress * 100)}%`
-                    : 'Обрабатываем локально…'
+                  ? activeWeightState?.state === 'busy'
+                    ? `Скачиваем модель… ${Math.round(activeWeightState.progress * 100)}%`
+                    : aiProgress
+                      ? `Обрабатываем локально… ${Math.round(aiProgress * 100)}%`
+                      : 'Обрабатываем локально…'
                   : 'Увеличить изображение'}
               </button>
               {!image && <p className="button-hint">Сначала выберите изображение</p>}
@@ -690,9 +732,9 @@ function App() {
             <span className="kicker">БИБЛИОТЕКА МОДЕЛЕЙ</span>
             <h2 className="panel-title">Движки и модели</h2>
             <p>
-              AI-движок работает через ONNX Runtime {ORT_VERSION}. Веса скачиваются один раз,
-              проверяются по размеру и SHA-256 и остаются в кэше браузера — обработка идёт на
-              вашем устройстве.
+              AI-движок работает через ONNX Runtime {ORT_VERSION}. Нужная модель скачивается сама
+              при выборе инструмента, проверяется по размеру и SHA-256 и остаётся в кэше браузера:
+              дальше она используется без загрузки, а обработка идёт на вашем устройстве.
             </p>
 
             <div className="engine-box">
