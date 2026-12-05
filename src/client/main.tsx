@@ -14,7 +14,13 @@ import {
   type EngineId,
   type ImageKind,
 } from './engine'
-import { addHistory, HISTORY_LIMIT, loadHistory, type HistoryItem } from './history'
+import {
+  addHistory,
+  HISTORY_LIMIT,
+  loadHistory,
+  readHistoryFile,
+  type HistoryItem,
+} from './history'
 import { getExportName, planUpscale, type OutputFormat } from './upscale'
 import './style.css'
 
@@ -98,6 +104,58 @@ function formatLabel(format: OutputFormat) {
   return format === 'image/png' ? 'PNG' : format === 'image/jpeg' ? 'JPG' : 'WebP'
 }
 
+function formatFromMime(type: string): OutputFormat {
+  return type === 'image/jpeg'
+    ? 'image/jpeg'
+    : type === 'image/webp'
+      ? 'image/webp'
+      : 'image/png'
+}
+
+function scaleOf(value: number): 2 | 4 {
+  return value === 4 ? 4 : 2
+}
+
+type ViewerState = {
+  url: string
+  title: string
+  /** Download target; the untouched original has none. */
+  file?: { name: string; scale: 2 | 4; format: OutputFormat }
+  /** The viewer owns this object URL and must release it on close. */
+  owned?: boolean
+}
+
+/** A tiny preview of a stored result; it releases its URL on unmount. */
+function HistoryThumb({ id, hasFile }: { id: string; hasFile?: boolean }) {
+  const [url, setUrl] = useState('')
+  useEffect(() => {
+    if (!hasFile) {
+      setUrl('')
+      return
+    }
+    let live = true
+    let created = ''
+    void readHistoryFile(id)
+      .then((blob) => {
+        if (!blob || !live) return
+        created = URL.createObjectURL(blob)
+        setUrl(created)
+      })
+      .catch(() => undefined)
+    return () => {
+      live = false
+      if (created) URL.revokeObjectURL(created)
+    }
+  }, [id, hasFile])
+  return url ? (
+    <img className="history-thumb" src={url} alt="" />
+  ) : (
+    <span className="history-thumb is-empty">
+      <Icon name="image" />
+    </span>
+  )
+}
+
 function App() {
   const [session, setSession] = useState<Session | null>(null)
   const [signInError, setSignInError] = useState('')
@@ -121,6 +179,8 @@ function App() {
   const [aiEnabled, setAiEnabled] = useState(true)
   const [backend, setBackend] = useState<'wasm' | 'webgpu'>('wasm')
   const [aiProgress, setAiProgress] = useState(0)
+  const [viewer, setViewer] = useState<ViewerState | null>(null)
+  const [zoom, setZoom] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<HTMLElement>(null)
   const modelRef = useRef<{ key: string; model: CuganModel } | null>(null)
@@ -219,6 +279,20 @@ function App() {
     if (result) URL.revokeObjectURL(result)
   }, [result])
 
+  // Escape closes the full-size viewer, like any other overlay.
+  useEffect(() => {
+    if (!viewer) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape')
+        setViewer((current) => {
+          if (current?.owned) URL.revokeObjectURL(current.url)
+          return null
+        })
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [viewer])
+
   // The Telegram back button mirrors the in-app tabs.
   useEffect(() => {
     const back = window.Telegram?.WebApp?.BackButton
@@ -306,6 +380,7 @@ function App() {
 
       const item: HistoryItem = {
         id: crypto.randomUUID(),
+        hasFile: true,
         name: image.name,
         date: new Date().toISOString(),
         sourceWidth: sourcePixels.width,
@@ -318,7 +393,8 @@ function App() {
         modelKind: engineName,
       }
       setHistory((current) => [item, ...current].slice(0, HISTORY_LIMIT))
-      await addHistory(item).catch(() => undefined)
+      // The result image is kept too, so history can show and re-download it.
+      await addHistory(item, rendered.blob).catch(() => undefined)
     } catch (reason: unknown) {
       setError(
         reason instanceof Error
@@ -416,6 +492,55 @@ function App() {
     link.href = result
     link.download = getExportName(image.name, scale, format)
     link.click()
+  }
+
+  function openViewer(url: string, title: string, file?: ViewerState['file'], owned = false) {
+    setViewer({ url, title, file, owned })
+    setZoom(false)
+  }
+
+  function closeViewer() {
+    setViewer((current) => {
+      if (current?.owned) URL.revokeObjectURL(current.url)
+      return null
+    })
+    setZoom(false)
+  }
+
+  function downloadViewer() {
+    if (!viewer?.file) return
+    const link = document.createElement('a')
+    link.href = viewer.url
+    link.download = getExportName(viewer.file.name, viewer.file.scale, viewer.file.format)
+    link.click()
+  }
+
+  async function openHistoryItem(item: HistoryItem) {
+    const blob = await readHistoryFile(item.id)
+    if (!blob) {
+      setError('У этой записи изображение не сохранено на устройстве.')
+      return
+    }
+    openViewer(
+      URL.createObjectURL(blob),
+      item.name,
+      { name: item.name, scale: scaleOf(item.scale), format: formatFromMime(blob.type) },
+      true,
+    )
+  }
+
+  async function downloadHistoryItem(item: HistoryItem) {
+    const blob = await readHistoryFile(item.id)
+    if (!blob) {
+      setError('У этой записи изображение не сохранено на устройстве.')
+      return
+    }
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = getExportName(item.name, scaleOf(item.scale), formatFromMime(blob.type))
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 10_000)
   }
 
   const displayName =
@@ -666,14 +791,35 @@ function App() {
                 </div>
                 <div className="comparison">
                   <figure>
-                    <img src={preview} alt="Оригинал" />
+                    <button
+                      className="figure-zoom"
+                      type="button"
+                      onClick={() => openViewer(preview, `Оригинал · ${image?.name ?? 'кадр'}`)}
+                    >
+                      <img src={preview} alt="Оригинал" />
+                    </button>
                     <figcaption>Оригинал · {sourceSize.width} × {sourceSize.height}</figcaption>
                   </figure>
                   <figure>
-                    <img src={result} alt="Результат увеличения" />
+                    <button
+                      className="figure-zoom"
+                      type="button"
+                      onClick={() =>
+                        openViewer(result, `${scale}× · ${resultSize.width} × ${resultSize.height}`, {
+                          name: image?.name ?? 'image.png',
+                          scale,
+                          format,
+                        })
+                      }
+                    >
+                      <img src={result} alt="Результат увеличения" />
+                    </button>
                     <figcaption>{scale}× · {resultSize.width} × {resultSize.height}</figcaption>
                   </figure>
                 </div>
+                <p className="result-hint">
+                  Нажмите на кадр, чтобы открыть его на весь экран и рассмотреть разницу в деталях.
+                </p>
                 <p className="result-note">
                   Движок: {resultEngine || engineLabels.canvas}.{' '}
                   {resultEngineId === 'canvas'
@@ -820,14 +966,43 @@ function App() {
               <div className="history-list">
                 {history.map((item) => (
                   <div className="history-item" key={item.id}>
-                    <div>
+                    <button
+                      className="history-thumb-button"
+                      type="button"
+                      onClick={() => void openHistoryItem(item)}
+                      aria-label={`Открыть ${item.name}`}
+                    >
+                      <HistoryThumb id={item.id} hasFile={item.hasFile} />
+                    </button>
+                    <div className="history-body">
                       <b>{item.name}</b>
                       <small>
                         {item.sourceWidth} × {item.sourceHeight} → {item.resultWidth} × {item.resultHeight} · {item.scale}× · {item.format}
                         {item.modelKind || item.engine ? ` · ${item.modelKind || item.engine}` : ''}
                       </small>
+                      <small className="history-when">
+                        {new Date(item.date).toLocaleString('ru-RU')}
+                        {item.hasFile ? '' : ' · изображение не сохранено'}
+                      </small>
+                      <div className="history-actions">
+                        <button
+                          className="button button-ghost small"
+                          type="button"
+                          disabled={!item.hasFile}
+                          onClick={() => void openHistoryItem(item)}
+                        >
+                          <Icon name="image" /> Открыть
+                        </button>
+                        <button
+                          className="button button-ghost small"
+                          type="button"
+                          disabled={!item.hasFile}
+                          onClick={() => void downloadHistoryItem(item)}
+                        >
+                          <Icon name="download" /> Скачать
+                        </button>
+                      </div>
                     </div>
-                    <time>{new Date(item.date).toLocaleDateString('ru-RU')}</time>
                   </div>
                 ))}
               </div>
@@ -885,6 +1060,36 @@ function App() {
           <span>{displayName}</span>
         </footer>
       </main>
+
+      {viewer && (
+        <div className="lightbox" role="dialog" aria-modal="true" aria-label={viewer.title}>
+          <div className="lightbox-bar">
+            <b>{viewer.title}</b>
+            <div className="lightbox-actions">
+              {viewer.file && (
+                <button className="button button-ghost small" type="button" onClick={downloadViewer}>
+                  <Icon name="download" /> Скачать
+                </button>
+              )}
+              <button className="button button-ghost small" type="button" onClick={closeViewer}>
+                Закрыть
+              </button>
+            </div>
+          </div>
+          <div className={`lightbox-stage ${zoom ? 'is-actual' : ''}`}>
+            <img
+              src={viewer.url}
+              alt={viewer.title}
+              onClick={() => setZoom((value) => !value)}
+            />
+          </div>
+          <p className="lightbox-hint">
+            {zoom
+              ? 'Масштаб 1:1 — прокручивайте кадр, чтобы рассмотреть детали'
+              : 'Нажмите на изображение, чтобы увидеть пиксели 1:1'}
+          </p>
+        </div>
+      )}
 
       <nav className="app-nav" aria-label="Основная навигация">
         {tabs.map((tab) => (
