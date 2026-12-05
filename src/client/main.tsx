@@ -1,7 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Session } from '../shared/types'
-import { imageKinds, models, modelFor, renderCanvas, type ImageKind } from './engine'
+import { downloadWeight, findCached, readCached, removeCached } from './ai/cache'
+import { openCugan, upscaleWithCugan, type CuganModel } from './ai/cugan'
+import { detectGpu, loadOrt, ORT_VERSION, type GpuInfo } from './ai/runtime'
+import { formatBytes, realCuganWeights, weightFor, type WeightSpec } from './ai/spec'
+import {
+  engineLabels,
+  imageKinds,
+  renderCanvas,
+  renderPixels,
+  type EngineId,
+  type ImageKind,
+} from './engine'
 import { addHistory, HISTORY_LIMIT, loadHistory, type HistoryItem } from './history'
 import { getExportName, planUpscale, type OutputFormat } from './upscale'
 import './style.css'
@@ -76,6 +87,12 @@ function Icon({ name }: { name: IconName }) {
   )
 }
 
+type WeightState = {
+  state: 'idle' | 'busy' | 'cached' | 'error'
+  progress: number
+  message: string
+}
+
 function formatLabel(format: OutputFormat) {
   return format === 'image/png' ? 'PNG' : format === 'image/jpeg' ? 'JPG' : 'WebP'
 }
@@ -97,8 +114,15 @@ function App() {
   const [history, setHistory] = useState<HistoryItem[]>([])
   const [processing, setProcessing] = useState(false)
   const [error, setError] = useState('')
+  const [resultEngineId, setResultEngineId] = useState<EngineId>('canvas')
+  const [gpu, setGpu] = useState<GpuInfo | null>(null)
+  const [weightState, setWeightState] = useState<Record<string, WeightState>>({})
+  const [aiEnabled, setAiEnabled] = useState(true)
+  const [backend, setBackend] = useState<'wasm' | 'webgpu'>('wasm')
+  const [aiProgress, setAiProgress] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<HTMLElement>(null)
+  const modelRef = useRef<{ key: string; model: CuganModel } | null>(null)
 
   // Telegram launches the app with signed initData; the server verifies it and
   // answers with an HttpOnly cookie. A plain browser simply stays signed out.
@@ -136,6 +160,31 @@ function App() {
 
     void start()
     void loadHistory().then((items) => live && setHistory(items))
+    return () => {
+      live = false
+    }
+  }, [])
+
+  // Probe the GPU once and remember which weights are already on this device.
+  useEffect(() => {
+    let live = true
+    void detectGpu().then((info) => live && setGpu(info))
+    void Promise.all(
+      realCuganWeights.map(async (spec) => ({ id: spec.id, hit: await findCached(spec.id) })),
+    ).then((entries) => {
+      if (!live) return
+      setWeightState((current) => {
+        const next = { ...current }
+        for (const entry of entries)
+          if (entry.hit)
+            next[entry.id] = {
+              state: 'cached',
+              progress: 1,
+              message: `В кэше устройства · ${formatBytes(entry.hit.bytes)}`,
+            }
+        return next
+      })
+    })
     return () => {
       live = false
     }
@@ -199,18 +248,56 @@ function App() {
       const plan = planUpscale(sourcePixels, scale)
       if (!plan.allowed) throw new Error(plan.reason)
 
-      const model = modelFor(kind)
-      const rendered = await renderCanvas({
-        source,
-        width: plan.size.width,
-        height: plan.size.height,
-        format,
-        quality,
-      })
+      const spec = weightFor(scale)
+      const cached = spec ? weightState[spec.id]?.state === 'cached' : false
+      const useModel = aiEnabled && Boolean(spec) && cached
+      let rendered: { blob: Blob; width: number; height: number }
+      let engineName = engineLabels.canvas
+      let engine: EngineId = 'canvas'
+
+      if (spec && useModel) {
+        const weights = await readCached(spec.id)
+        if (!weights)
+          throw new Error('Модель исчезла из кэша. Скачайте её заново в разделе «Модели».')
+        const useWebGPU = backend === 'webgpu' && Boolean(gpu?.webgpu)
+        const key = `${spec.id}:${useWebGPU ? 'webgpu' : 'wasm'}`
+        if (modelRef.current?.key !== key) {
+          setAiProgress(0)
+          const ort = await loadOrt()
+          modelRef.current = {
+            key,
+            model: await openCugan(ort, weights, spec, { useWebGPU }),
+          }
+        }
+        const pixels = await upscaleWithCugan(
+          source,
+          sourcePixels.width,
+          sourcePixels.height,
+          modelRef.current.model,
+          {
+            tile: 192,
+            overlap: 12,
+            onProgress: (done, total) => setAiProgress(total ? done / total : 0),
+          },
+        )
+        rendered = await renderPixels(pixels, format, quality)
+        engine = modelRef.current.model.backend === 'webgpu' ? 'onnx-webgpu' : 'onnx-wasm'
+        engineName = `${spec.name} · ${modelRef.current.model.backend === 'webgpu' ? 'WebGPU' : 'WASM'}`
+      } else {
+        rendered = await renderCanvas({
+          source,
+          width: plan.size.width,
+          height: plan.size.height,
+          format,
+          quality,
+        })
+      }
+
       if (result) URL.revokeObjectURL(result)
       setResult(URL.createObjectURL(rendered.blob))
       setResultSize({ width: rendered.width, height: rendered.height })
-      setResultEngine(model.name)
+      setResultEngine(engineName)
+      setResultEngineId(engine)
 
       const item: HistoryItem = {
         id: crypto.randomUUID(),
@@ -222,8 +309,8 @@ function App() {
         resultHeight: rendered.height,
         scale,
         format: formatLabel(format),
-        engine: rendered.engine,
-        modelKind: model.name,
+        engine,
+        modelKind: engineName,
       }
       setHistory((current) => [item, ...current].slice(0, HISTORY_LIMIT))
       await addHistory(item).catch(() => undefined)
@@ -236,7 +323,55 @@ function App() {
     } finally {
       URL.revokeObjectURL(sourceUrl)
       setProcessing(false)
+      setAiProgress(0)
     }
+  }
+
+  async function downloadModel(spec: WeightSpec) {
+    setWeightState((current) => ({
+      ...current,
+      [spec.id]: { state: 'busy', progress: 0, message: 'Скачиваем…' },
+    }))
+    try {
+      await downloadWeight(spec, {
+        onProgress: (share) =>
+          setWeightState((current) => ({
+            ...current,
+            [spec.id]: {
+              state: 'busy',
+              progress: share,
+              message: `Скачиваем · ${Math.round(share * 100)}%`,
+            },
+          })),
+      })
+      setWeightState((current) => ({
+        ...current,
+        [spec.id]: {
+          state: 'cached',
+          progress: 1,
+          message: 'Размер и SHA-256 совпали, модель в кэше устройства',
+        },
+      }))
+    } catch (reason: unknown) {
+      modelRef.current = null
+      setWeightState((current) => ({
+        ...current,
+        [spec.id]: {
+          state: 'error',
+          progress: 0,
+          message: reason instanceof Error ? reason.message : 'Не удалось скачать модель',
+        },
+      }))
+    }
+  }
+
+  async function forgetModel(spec: WeightSpec) {
+    await removeCached(spec.id)
+    if (modelRef.current?.key.startsWith(spec.id)) modelRef.current = null
+    setWeightState((current) => ({
+      ...current,
+      [spec.id]: { state: 'idle', progress: 0, message: 'Не скачана' },
+    }))
   }
 
   function downloadResult() {
@@ -252,7 +387,11 @@ function App() {
   const historyShare = Math.round((history.length / HISTORY_LIMIT) * 100)
   const pageTitle =
     activeTab === 'home' ? 'Студия' : tabs.find((tab) => tab.id === activeTab)?.label
-  const model = modelFor(kind)
+  const activeWeight = weightFor(scale)
+  const activeCached = activeWeight
+    ? weightState[activeWeight.id]?.state === 'cached'
+    : false
+  const aiActive = aiEnabled && Boolean(activeWeight) && activeCached
   const signedIn = Boolean(session?.user)
 
   return (
@@ -314,8 +453,8 @@ function App() {
               <div className="stats">
                 <div className="stat">
                   <span className="stat-label"><Icon name="spark" /> ДВИЖОК</span>
-                  <b>Canvas</b>
-                  <small>AI-модель не подключена</small>
+                  <b>{aiActive ? 'Real-CUGAN' : 'Canvas'}</b>
+                  <small>{aiActive ? `ONNX Runtime · ${backend === 'webgpu' && gpu?.webgpu ? 'WebGPU' : 'WASM'}` : 'Модель не подключена'}</small>
                 </div>
                 <div className="stat">
                   <span className="stat-label"><Icon name="image" /> ФОРМАТЫ</span>
@@ -370,7 +509,7 @@ function App() {
             <section className="card settings-card">
               <div className="setting-label">
                 <span>ПРЕСЕТ МОДЕЛИ</span>
-                <small>Пока используется Canvas, пресет выбирает будущую AI-модель</small>
+                <small>Пресет и масштаб выбирают, какая модель обработает кадр</small>
               </div>
               <div className="choice-row">
                 {imageKinds.map((item) => (
@@ -379,10 +518,54 @@ function App() {
                   </button>
                 ))}
               </div>
-              <p className="engine-note">
-                Движок сейчас: Canvas. Пресету «{kind}» соответствует {model.name}
-                {model.status === 'planned' ? ' — модель ещё не подключена.' : '.'}
-              </p>
+              <div className="engine-box">
+                <div className="engine-head">
+                  <b>AI-движок</b>
+                  <span className={`coming-chip ${aiActive ? 'is-ready' : ''}`}>
+                    {aiActive ? 'РАБОТАЕТ' : 'CANVAS'}
+                  </span>
+                </div>
+                <p className="engine-note">
+                  {gpu?.message ?? 'Проверяем поддержку WebGPU…'}
+                  {activeWeight
+                    ? ` Пресету «${kind}» соответствует ${activeWeight.name} (${formatBytes(activeWeight.bytes)}).`
+                    : ''}
+                  {activeWeight && !activeCached
+                    ? ' Модель ещё не скачана: это можно сделать в разделе «Модели».'
+                    : ''}
+                </p>
+                <div className="engine-actions">
+                  <button
+                    className={`choice ${aiActive ? 'selected' : ''}`}
+                    type="button"
+                    disabled={!activeCached}
+                    onClick={() => setAiEnabled((value) => !value)}
+                  >
+                    {aiActive ? 'AI включён' : 'AI выключен'}
+                  </button>
+                  <button className="text-link" type="button" onClick={() => setActiveTab('models')}>
+                    Модели <Icon name="arrow" />
+                  </button>
+                </div>
+                <div className="engine-backend">
+                  <span>Считать на</span>
+                  {(['wasm', 'webgpu'] as const).map((value) => (
+                    <button
+                      key={value}
+                      className={`choice ${backend === value ? 'selected' : ''}`}
+                      type="button"
+                      disabled={value === 'webgpu' && !gpu?.webgpu}
+                      onClick={() => setBackend(value)}
+                    >
+                      {value === 'wasm' ? 'WASM' : 'WebGPU'}
+                    </button>
+                  ))}
+                </div>
+                <p className="engine-note">
+                  WASM — рабочий вариант: на замере Real-CUGAN на нём в разы быстрее.
+                  WebGPU включён, но на части GPU медленнее — проверяйте на своих кадрах.
+                </p>
+              </div>
 
               <div className="setting-divider" />
 
@@ -418,7 +601,12 @@ function App() {
               </div>
 
               <button className="button button-primary block process-button" type="button" disabled={!image || processing} onClick={() => void processImage()}>
-                <Icon name="spark" /> {processing ? 'Обрабатываем локально…' : 'Увеличить изображение'}
+                <Icon name="spark" />{' '}
+                {processing
+                  ? aiProgress
+                    ? `Обрабатываем локально… ${Math.round(aiProgress * 100)}%`
+                    : 'Обрабатываем локально…'
+                  : 'Увеличить изображение'}
               </button>
               {!image && <p className="button-hint">Сначала выберите изображение</p>}
             </section>
@@ -445,7 +633,10 @@ function App() {
                   </figure>
                 </div>
                 <p className="result-note">
-                  Движок: {resultEngine || 'Canvas'}. Это интерполяция браузера, а не нейросетевое восстановление деталей — AI-движок подключается следующим этапом.
+                  Движок: {resultEngine || engineLabels.canvas}.{' '}
+                  {resultEngineId === 'canvas'
+                    ? 'Это интерполяция браузера без восстановления мелких деталей — для нейросетевого апскейла скачайте модель Real-CUGAN в разделе «Модели».'
+                    : 'Модель работала на вашем устройстве, изображение не покидало браузер.'}
                 </p>
               </section>
             )}
@@ -498,23 +689,83 @@ function App() {
             <span className="card-icon"><Icon name="layers" /></span>
             <span className="kicker">БИБЛИОТЕКА МОДЕЛЕЙ</span>
             <h2 className="panel-title">Движки и модели</h2>
-            <p>Работает только Canvas. AI-модели показаны без весов: загрузка, проверка целостности и удаление появятся вместе с ONNX Runtime.</p>
-            {models.map((item) => (
-              <div className="model-row" key={item.id}>
-                <span className="model-icon">{item.status === 'ready' ? '✧' : '◇'}</span>
-                <div>
-                  <b>{item.name}</b>
-                  <small>{item.description}</small>
-                  <small className="model-meta">
-                    Движок: {item.engine} · Вес: {item.sizeLabel} · Пресеты:{' '}
-                    {item.kinds.join(', ')}
-                  </small>
-                </div>
-                <span className={`coming-chip ${item.status === 'ready' ? 'is-ready' : ''}`}>
-                  {item.status === 'ready' ? 'РАБОТАЕТ' : 'НЕ ПОДКЛЮЧЕНА'}
+            <p>
+              AI-движок работает через ONNX Runtime {ORT_VERSION}. Веса скачиваются один раз,
+              проверяются по размеру и SHA-256 и остаются в кэше браузера — обработка идёт на
+              вашем устройстве.
+            </p>
+
+            <div className="engine-box">
+              <div className="engine-head">
+                <b>ONNX Runtime {ORT_VERSION}</b>
+                <span className={`coming-chip ${gpu?.webgpu ? 'is-ready' : ''}`}>
+                  {gpu ? (gpu.webgpu ? 'WEBGPU' : 'WASM') : 'ПРОВЕРКА'}
                 </span>
               </div>
-            ))}
+              <p className="engine-note">{gpu?.message ?? 'Проверяем поддержку WebGPU…'}</p>
+            </div>
+
+            {realCuganWeights.map((spec) => {
+              const state = weightState[spec.id]
+              const busy = state?.state === 'busy'
+              const ready = state?.state === 'cached'
+              const percent = Math.round((state?.progress ?? 0) * 100)
+              return (
+                <div className="model-row" key={spec.id}>
+                  <span className="model-icon">{ready ? '✧' : '◇'}</span>
+                  <div>
+                    <b>{spec.name}</b>
+                    <small>{spec.note}</small>
+                    <small className="model-meta">
+                      {spec.scale}× · {formatBytes(spec.bytes)} · {spec.license}
+                    </small>
+                    <small className="model-meta">{state?.message ?? 'Не скачана'}</small>
+                    {busy && (
+                      <div className="progress model-progress" role="img" aria-label={`Скачано ${percent}%`}>
+                        <span style={{ width: `${percent}%` }} />
+                      </div>
+                    )}
+                    <div className="model-actions">
+                      <button
+                        className="button button-ghost small"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void downloadModel(spec)}
+                      >
+                        <Icon name="download" /> {ready ? 'Проверить заново' : 'Скачать'}
+                      </button>
+                      {ready && (
+                        <button
+                          className="button button-ghost small"
+                          type="button"
+                          onClick={() => void forgetModel(spec)}
+                        >
+                          Удалить из кэша
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <span className={`coming-chip ${ready ? 'is-ready' : ''}`}>
+                    {ready ? 'В КЭШЕ' : busy ? 'ЗАГРУЗКА' : 'НЕ СКАЧАНА'}
+                  </span>
+                </div>
+              )
+            })}
+
+            <div className="model-row">
+              <span className="model-icon">✧</span>
+              <div>
+                <b>Canvas (интерполяция браузера)</b>
+                <small>Без загрузок и без модели: быстро, но без восстановления деталей.</small>
+                <small className="model-meta">Все пресеты · 0 МБ</small>
+              </div>
+              <span className="coming-chip is-ready">РАБОТАЕТ</span>
+            </div>
+
+            <p className="engine-note">
+              Real-ESRGAN для фото добавится тем же конвейером, когда будет подходящий
+              ONNX-файл с известной контрольной суммой.
+            </p>
           </section>
         )}
 
@@ -572,7 +823,8 @@ function App() {
                 <b>{session?.user?.id}</b>
               </div>
             )}
-            <div className="profile-row"><span>Движок</span><b>Canvas</b></div>
+            <div className="profile-row"><span>Движок</span><b>{aiActive ? 'Real-CUGAN' : 'Canvas'}</b></div>
+            <div className="profile-row"><span>WebGPU</span><b>{gpu ? (gpu.webgpu ? 'Доступен' : 'Нет, WASM') : '…'}</b></div>
             <div className="profile-row"><span>Обработка</span><b>На устройстве</b></div>
             <div className="profile-row"><span>Local History</span><b>{history.length} записей</b></div>
             {!signedIn && (
