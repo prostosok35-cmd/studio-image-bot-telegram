@@ -152,3 +152,27 @@ describe('public surface', () => {
     expect(response.headers.get('Set-Cookie')).toContain('Max-Age=0')
   })
 })
+
+describe('deployed origin without APP_ORIGIN', () => {
+  test('same-origin sign-in reaches Telegram verification', async () => {
+    const response = await call('/api/auth/telegram', {
+      method: 'POST',
+      body: { initData: 'auth_date=1&hash=deadbeef' },
+      env: makeEnv({ APP_ORIGIN: undefined }),
+    })
+    expect(response.status).toBe(401)
+  })
+
+  test('a foreign origin is still refused', async () => {
+    expect(
+      (
+        await call('/api/auth/telegram', {
+          method: 'POST',
+          body: { initData: 'x' },
+          headers: { Origin: 'https://evil.example' },
+          env: makeEnv({ APP_ORIGIN: undefined }),
+        })
+      ).status,
+    ).toBe(403)
+  })
+})

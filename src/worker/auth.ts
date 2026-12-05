@@ -34,8 +34,13 @@ export function authMode(
   return env.APP_ORIGIN || !isLoopback(request) ? 'telegram' : 'browser'
 }
 
+/**
+ * Where our own page lives. APP_ORIGIN pins it explicitly (custom domain,
+ * local tests); otherwise the Worker trusts the origin the request reached it
+ * on, so a deployed site needs no extra variable to accept its own form posts.
+ */
 export function appOrigin(request: Request, env: Env): string | null {
-  return env.APP_ORIGIN || (isLoopback(request) ? new URL(request.url).origin : null)
+  return env.APP_ORIGIN || new URL(request.url).origin
 }
 
 /** Mutations must come from our own page, never a foreign Origin. */
