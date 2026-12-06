@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "web-app",
+  "name": "noyume-upscale",
   "main": "src/worker/index.ts",
   "compatibility_date": "2026-11-11",
   "assets": {
@@ -8,9 +8,5 @@
     "binding": "ASSETS",
     "run_worker_first": true,
     "not_found_handling": "single-page-application"
-  },
-  // Only local data during development. Sites provisions its own database.
-  "d1_databases": [
-    { "binding": "DB", "database_name": "web-app", "database_id": "00000000-0000-0000-0000-000000000000" }
-  ]
+  }
 }

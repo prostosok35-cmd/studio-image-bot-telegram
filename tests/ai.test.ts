@@ -21,10 +21,21 @@ describe('weight manifest', () => {
     }
   })
 
-  test('a scale maps to exactly one native model', () => {
-    expect(weightFor(2)?.scale).toBe(2)
-    expect(weightFor(4)?.scale).toBe(4)
-    expect(realCuganWeights.filter((weight) => weight.scale === 2)).toHaveLength(1)
+  test('every scale has one model per preset, and they are different files', () => {
+    for (const scale of [2, 4] as const) {
+      const clean = weightFor(scale, 'clean')
+      const denoise = weightFor(scale, 'denoise')
+      expect(clean?.scale).toBe(scale)
+      expect(denoise?.scale).toBe(scale)
+      expect(clean?.url).not.toBe(denoise?.url)
+      expect(clean?.sha256).not.toBe(denoise?.sha256)
+    }
+    expect(realCuganWeights).toHaveLength(4)
+  })
+
+  test('the chosen preset, not the label, decides the file', () => {
+    expect(weightFor(2, 'denoise')?.url).toContain('denoise3x')
+    expect(weightFor(4, 'clean')?.url).toContain('no-denoise')
   })
 
   test('unverifiable weights are refused before any download', () => {

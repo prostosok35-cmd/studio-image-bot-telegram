@@ -8,10 +8,6 @@ import type { OutputFormat } from './upscale'
  */
 export type EngineId = 'canvas' | 'onnx-webgpu' | 'onnx-wasm'
 
-export type ImageKind = 'Anime' | 'AI Art' | 'Photo' | 'General'
-
-export const imageKinds: ImageKind[] = ['Anime', 'AI Art', 'Photo', 'General']
-
 export const engineLabels: Record<EngineId, string> = {
   canvas: 'Canvas (интерполяция браузера)',
   'onnx-webgpu': 'Real-CUGAN · WebGPU',
@@ -69,11 +65,16 @@ export async function renderCanvas({
   return { blob, width, height, engine: 'canvas' }
 }
 
-/** Encodes neural output (an RGBA buffer) with the chosen format and quality. */
+/**
+ * Encodes neural output (an RGBA buffer) with the chosen format and quality.
+ * The caller names the engine that produced the pixels, so history never
+ * records a neural result as a plain canvas resize.
+ */
 export async function renderPixels(
   pixels: ImageData,
   format: OutputFormat,
   quality: number,
+  engine: EngineId,
 ): Promise<RenderResult> {
   const canvas = document.createElement('canvas')
   canvas.width = pixels.width
@@ -84,5 +85,5 @@ export async function renderPixels(
   const blob = await encode(canvas, format, quality)
   canvas.width = 0
   canvas.height = 0
-  return { blob, width: pixels.width, height: pixels.height, engine: 'canvas' }
+  return { blob, width: pixels.width, height: pixels.height, engine }
 }

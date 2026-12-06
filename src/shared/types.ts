@@ -9,5 +9,4 @@ export type TelegramUser = {
 export type Session = {
   user: TelegramUser | null
   mode: 'telegram' | 'browser' | 'setup'
-  database: boolean
 }

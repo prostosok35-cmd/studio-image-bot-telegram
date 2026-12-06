@@ -39,7 +39,6 @@ describe('session endpoint', () => {
     expect(await response.json()).toEqual({
       user: null,
       mode: 'telegram',
-      database: false,
     })
   })
 

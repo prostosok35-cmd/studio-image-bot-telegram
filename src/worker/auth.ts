@@ -7,7 +7,6 @@ import {
 
 export type Env = {
   ASSETS: Fetcher
-  DB?: D1Database
   /** BotFather token. Only present as a Sites secret, never in the repo. */
   BOT_TOKEN?: string
   /** Optional separate cookie signing key; falls back to the bot token. */

@@ -58,6 +58,8 @@ export async function openCugan(
 export type UpscaleOptions = {
   tile?: number
   overlap?: number
+  /** Real-CUGAN enhancement strength; falls back to the manifest value. */
+  alpha?: number
   onProgress?: (done: number, total: number) => void
   signal?: AbortSignal
 }
@@ -108,6 +110,7 @@ export async function upscaleWithCugan(
 
   const tiles = planTiles(width, height, scale, options.tile, options.overlap)
   const plane = outWidth * outHeight
+  const alphaValue = Math.min(Math.max(options.alpha ?? model.alphaValue, 0), 1)
 
   for (const [index, tile] of tiles.entries()) {
     if (options.signal?.aborted) throw new Error('Обработка отменена')
@@ -131,7 +134,7 @@ export async function upscaleWithCugan(
     if (model.alpha)
       feeds[model.alpha] = new model.ort.Tensor(
         'float32',
-        new Float32Array([model.alphaValue]),
+        new Float32Array([alphaValue]),
         [],
       )
 

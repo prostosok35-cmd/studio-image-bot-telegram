@@ -48,7 +48,6 @@ export function createApp(hooks: AuthHooks = {}) {
     c.json({
       user: await authenticate(c.req.raw, c.env),
       mode: authMode(c.req.raw, c.env),
-      database: Boolean(c.env.DB),
     }),
   )
 

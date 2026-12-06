@@ -7,10 +7,37 @@
  */
 export type ModelScale = 2 | 4
 
+/** Real-CUGAN ships one file per denoise strength; v1 pins the two ends. */
+export type PresetId = 'clean' | 'denoise'
+
+export type Preset = {
+  id: PresetId
+  label: string
+  note: string
+}
+
+export const presets: Preset[] = [
+  {
+    id: 'clean',
+    label: 'Без шумоподавления',
+    note: 'Чистые иллюстрации и сканы: модель не трогает зерно и текстуру.',
+  },
+  {
+    id: 'denoise',
+    label: 'Сильное шумоподавление',
+    note: 'Сжатые кадры, JPEG-артефакты, шум: детали становятся мягче.',
+  },
+]
+
+export function presetLabel(id: PresetId): string {
+  return presets.find((preset) => preset.id === id)?.label ?? id
+}
+
 export type WeightSpec = {
   id: string
   name: string
   scale: ModelScale
+  preset: PresetId
   /** Value for the model's scalar `alpha` input (Real-CUGAN enhancement strength). */
   alpha: number
   bytes: number
@@ -23,39 +50,71 @@ export type WeightSpec = {
 const HUGGING_FACE =
   'https://huggingface.co/Hoshino-Yumetsuki/Real-CUGAN-ONNX/resolve/main/weights_v3'
 
+const LICENSE = 'Real-CUGAN — MIT (bilibili/ailab); ONNX-конвертация сообщества'
+
 /**
- * Real-CUGAN v3, conservative weights, exported to ONNX by the community.
- * Both files were probed with ONNX Runtime: inputs `image` (float32 NCHW,
- * dynamic size) and scalar `alpha`, output `output` (uint8 NCHW, scale ×
- * input size).
+ * Real-CUGAN v3 exported to ONNX by the community: inputs `image` (float32
+ * NCHW, dynamic size) and scalar `alpha`, output `output` (uint8 NCHW, scale ×
+ * input size). Sizes and digests are pinned from the published files.
  */
 export const realCuganWeights: WeightSpec[] = [
   {
-    id: 'realcugan-2x-conservative',
-    name: 'Real-CUGAN 2× Conservative',
+    id: 'realcugan-2x-clean',
+    name: 'Real-CUGAN 2× · без шумоподавления',
     scale: 2,
+    preset: 'clean',
     alpha: 1,
-    bytes: 5_167_295,
-    sha256: '9b8a3f012147419f5fc85171d9576529d22cd16481ac7c10543976e0490767fc',
-    url: `${HUGGING_FACE}/up2x-latest-conservative.onnx`,
-    license: 'Real-CUGAN — MIT (bilibili/ailab); ONNX-конвертация сообщества',
-    note: 'Аниме и иллюстрации, бережное усиление без сильного шумоподавления.',
+    bytes: 5_167_293,
+    sha256: 'c107edbafdeb493c39cfb3f0091822cba61476eb6cffdaa76c8d4caefec00279',
+    url: `${HUGGING_FACE}/up2x-latest-no-denoise.onnx`,
+    license: LICENSE,
+    note: 'Бережное усиление: сохраняет зерно и фактуру исходника.',
   },
   {
-    id: 'realcugan-4x-conservative',
-    name: 'Real-CUGAN 4× Conservative',
-    scale: 4,
+    id: 'realcugan-2x-denoise',
+    name: 'Real-CUGAN 2× · сильное шумоподавление',
+    scale: 2,
+    preset: 'denoise',
     alpha: 1,
-    bytes: 5_657_846,
-    sha256: '0a475c58fe7107c792f51a4ccf7c4a9a662bd7854dbba493d8f8220d7df3b5d7',
-    url: `${HUGGING_FACE}/up4x-latest-conservative.onnx`,
-    license: 'Real-CUGAN — MIT (bilibili/ailab); ONNX-конвертация сообщества',
+    bytes: 5_167_292,
+    sha256: 'f21b389477dc0b5d6a65aa8870f32c73482b2d655d7d46675260c49a505bcb5c',
+    url: `${HUGGING_FACE}/up2x-latest-denoise3x.onnx`,
+    license: LICENSE,
+    note: 'Гасит шум и артефакты сжатия сильнее всего.',
+  },
+  {
+    id: 'realcugan-4x-clean',
+    name: 'Real-CUGAN 4× · без шумоподавления',
+    scale: 4,
+    preset: 'clean',
+    alpha: 1,
+    bytes: 5_657_844,
+    sha256: '81fc75880ffe82e8cc5aacefa422dc4d61272dd854c0bbcde73eb3c9eb8f35e9',
+    url: `${HUGGING_FACE}/up4x-latest-no-denoise.onnx`,
+    license: LICENSE,
     note: 'Тот же движок с родным 4× выходом — крупнее и медленнее.',
+  },
+  {
+    id: 'realcugan-4x-denoise',
+    name: 'Real-CUGAN 4× · сильное шумоподавление',
+    scale: 4,
+    preset: 'denoise',
+    alpha: 1,
+    bytes: 5_657_843,
+    sha256: '2a0d4d6908eb7593a83bb5c21000805dc11b39869068a194da1d30210df301cd',
+    url: `${HUGGING_FACE}/up4x-latest-denoise3x.onnx`,
+    license: LICENSE,
+    note: '4× по шумному кадру: максимум разрешения при сильной чистке.',
   },
 ]
 
-export function weightFor(scale: ModelScale): WeightSpec | undefined {
-  return realCuganWeights.find((weight) => weight.scale === scale)
+export function weightFor(
+  scale: ModelScale,
+  preset: PresetId = 'clean',
+): WeightSpec | undefined {
+  return realCuganWeights.find(
+    (weight) => weight.scale === scale && weight.preset === preset,
+  )
 }
 
 export function formatBytes(bytes: number): string {
