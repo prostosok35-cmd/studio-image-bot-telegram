@@ -38,6 +38,7 @@ import {
   type CompressFormat,
   type CompressMode,
 } from './compress'
+import KadrStudio from './kadr/KadrStudio'
 import { getExportName, planUpscale, type OutputFormat } from './upscale'
 import './style.css'
 
@@ -187,7 +188,7 @@ function App() {
   const [aiProgress, setAiProgress] = useState(0)
   const [viewer, setViewer] = useState<ViewerState | null>(null)
   const [zoom, setZoom] = useState(false)
-  const [mode, setMode] = useState<'upscale' | 'compress'>('upscale')
+  const [mode, setMode] = useState<'upscale' | 'compress' | 'kadr'>('upscale')
   const [cFormat, setCFormat] = useState<CompressFormat>('image/jpeg')
   const [cMode, setCMode] = useState<CompressMode>('quality')
   const [cQuality, setCQuality] = useState(0.82)
@@ -715,7 +716,7 @@ function App() {
                 загружается на сервер и не покидает устройство.
               </p>
             </>
-          ) : (
+          ) : mode === 'compress' ? (
             <>
               <h1>Сжатие фото <em>локально</em></h1>
               <p>
@@ -723,10 +724,18 @@ function App() {
                 считаем до обработки. Изображение не покидает устройство.
               </p>
             </>
+          ) : (
+            <>
+              <h1>Студия «Кадр»: <em>видео и фото</em></h1>
+              <p>
+                Один шаблон на всю очередь: кадрирование, обрезка по времени, поиск
+                водяных знаков и пакетный экспорт. Всё считается на устройстве.
+              </p>
+            </>
           )}
         </section>
 
-        <nav className="mode-tabs" aria-label="Инструмент">
+        <nav className="mode-tabs is-three" aria-label="Инструмент">
           <button
             className={`mode-tab ${mode === 'upscale' ? 'selected' : ''}`}
             type="button"
@@ -740,6 +749,13 @@ function App() {
             onClick={() => setMode('compress')}
           >
             Сжать
+          </button>
+          <button
+            className={`mode-tab ${mode === 'kadr' ? 'selected' : ''}`}
+            type="button"
+            onClick={() => setMode('kadr')}
+          >
+            Кадр
           </button>
         </nav>
 
@@ -764,6 +780,10 @@ function App() {
           </p>
         )}
 
+        {mode === 'kadr' ? (
+          <KadrStudio />
+        ) : (
+        <>
         <section className="card" ref={uploadRef} id="upload">
           <div className="card-head">
             <div>
@@ -1358,6 +1378,8 @@ function App() {
             работает.
           </p>
         </section>
+        )}
+        </>
         )}
 
         <footer className="foot">

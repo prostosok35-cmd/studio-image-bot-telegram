@@ -1,0 +1,74 @@
+/* Кадр studio — shares the app's dark violet palette and card language. */
+.kadr{display:flex;flex-direction:column}
+.kadr-message{margin:12px 0 0!important}
+.kadr-left{text-align:left!important}
+.kadr-queue{margin-top:13px;display:flex;flex-direction:column}
+.kadr-queue-item{
+  display:flex;align-items:stretch;gap:8px;margin-top:9px;padding:9px 10px;
+  border:1px solid #262835;border-radius:14px;background:#14151d;
+  transition:border-color .2s ease,background .2s ease;
+}
+.kadr-queue-item.is-active{border-color:#6b57a8;background:#1c1830;box-shadow:inset 0 0 0 1px rgba(124,108,243,.22)}
+.kadr-queue-pick{display:flex;align-items:flex-start;gap:10px;flex:1;min-width:0;padding:0;border:0;background:none;text-align:left}
+.kadr-queue-num{
+  flex:0 0 auto;width:24px;height:24px;display:grid;place-items:center;border-radius:8px;
+  background:#221d33;border:1px solid #362c4d;color:#c6b1ff;font:700 11px Manrope,sans-serif;
+}
+.kadr-queue-body{display:flex;flex-direction:column;gap:3px;min-width:0}
+.kadr-queue-body b{font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kadr-queue-body small{font-size:10px;color:var(--muted)}
+.kadr-queue-body .kadr-ok{color:#7fe6bb}
+.kadr-queue-body .kadr-err{color:#ffb4c0;line-height:1.45;overflow-wrap:anywhere}
+.kadr-queue-progress{width:100%;margin-top:6px}
+.kadr-remove{
+  flex:0 0 auto;align-self:center;width:30px;height:30px;border-radius:10px;
+  border:1px solid #33303f;background:#181923;color:#a7aab9;font-size:12px;
+}
+.kadr-remove:hover{color:#ffb4c0;border-color:#5a3946}
+.kadr-ratios{display:flex;flex-wrap:wrap;gap:6px;margin-top:11px}
+.kadr-stage{
+  position:relative;margin-top:12px;border-radius:16px;overflow:hidden;
+  border:1px solid var(--line-soft);background:#0c0d12;min-height:120px;
+}
+.kadr-canvas{display:block;width:100%;height:auto;touch-action:none;cursor:grab}
+.kadr-canvas:active{cursor:grabbing}
+.kadr-transport{display:flex;align-items:center;flex-wrap:wrap;gap:7px;margin-top:12px}
+.kadr-zoom-value{min-width:44px;text-align:center;color:#c9bbeb;font-size:11px;font-weight:700}
+.kadr-slider-row{margin-top:9px!important}
+.kadr-slider-row input[type=range]{flex:1 1 auto;width:auto;min-width:90px}
+.kadr-film{
+  position:relative;display:flex;height:46px;margin-top:11px;border-radius:11px;overflow:hidden;
+  border:1px solid var(--line-soft);background:#101119;
+}
+.kadr-film img{flex:1 1 0;min-width:0;height:100%;object-fit:cover;opacity:.75}
+.kadr-film-window{
+  position:absolute;top:0;bottom:0;border-left:2px solid #b3a6ff;border-right:2px solid #b3a6ff;
+  background:rgba(124,108,243,.16);pointer-events:none;
+}
+.kadr-film-head{position:absolute;top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 8px rgba(255,255,255,.8);pointer-events:none}
+.kadr-tool-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:11px}
+.kadr-marks{margin-top:11px;display:flex;flex-direction:column}
+.kadr-mark{
+  display:flex;align-items:center;gap:8px;padding:9px 0;border-top:1px solid var(--line-soft);
+}
+.kadr-mark:first-child{border-top:0}
+.kadr-mark-main{
+  display:flex;align-items:flex-start;gap:9px;flex:1;min-width:0;padding:0;border:0;background:none;text-align:left;
+}
+.kadr-mark-main b{
+  flex:0 0 auto;width:22px;height:22px;display:grid;place-items:center;border-radius:7px;
+  background:#2c2115;border:1px solid #5a4023;color:#ffad5c;font:700 10.5px Manrope,sans-serif;
+}
+.kadr-mark-main span{display:flex;flex-direction:column;gap:3px;font-size:11px;color:#d6d3e3;min-width:0}
+.kadr-mark-main small{font-size:9.5px}
+.kadr-mark-in{color:#ffad5c}
+.kadr-mark-out{color:#7fe6bb}
+.kadr-results{margin-top:13px;display:flex;flex-direction:column}
+.kadr-result{
+  display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--line-soft);
+}
+.kadr-result:first-child{border-top:0}
+.kadr-result-body{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0}
+.kadr-result-body b{font-size:11.5px;overflow-wrap:anywhere}
+.kadr-result-body small{font-size:10px;color:var(--muted)}
+.kadr-cancel{border-color:#613b49;background:linear-gradient(98deg,#7a3f55,#663449)}
