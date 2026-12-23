@@ -263,6 +263,44 @@ a{color:inherit;text-decoration:none}
 .empty-state p{max-width:250px;margin:6px 0 14px;color:var(--muted);font-size:11.5px;line-height:1.6}
 .foot{display:flex;justify-content:center;gap:8px;margin:18px 2px 0;color:#6f7284;font-size:10.5px;text-align:center}
 
+/* tool switch + compression */
+.mode-tabs{
+  display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:0 0 13px;padding:5px;
+  border:1px solid var(--line);border-radius:16px;background:#111219;
+}
+.mode-tab{
+  min-height:40px;border:1px solid transparent;border-radius:12px;background:none;
+  color:#9a9db0;font-size:12px;font-weight:600;
+  transition:background .2s ease,color .2s ease,border-color .2s ease,transform .15s ease;
+}
+.mode-tab:active{transform:scale(.98)}
+.mode-tab.selected{
+  color:#fff;border-color:#6b57a8;
+  background:linear-gradient(160deg,#2c2350,#221c38);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 6px 18px rgba(64,48,140,.3);
+}
+.preset-row.is-three{grid-template-columns:repeat(3,1fr)}
+.inline-field{display:flex;align-items:center;gap:8px;margin-top:11px}
+.inline-field input,.target-row input{
+  width:120px;padding:10px 12px;border:1px solid #2f3242;border-radius:11px;
+  background:#161722;color:#e6e2f2;font:600 13px 'DM Sans',sans-serif;outline:none;
+}
+.inline-field input:focus,.target-row input:focus{border-color:#6b57a8;box-shadow:0 0 0 3px rgba(124,108,243,.18)}
+.inline-field span,.target-row span{color:#8b8fa3;font-size:11px}
+.quick-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+.chip{
+  padding:6px 10px;border:1px solid #2c2f3d;border-radius:999px;background:#161722;
+  color:#a7aab9;font-size:10.5px;transition:border-color .2s ease,background .2s ease,color .2s ease;
+}
+.chip:hover{background:#1d1f2c}
+.chip.selected{border-color:#6b57a8;background:#241d38;color:#d9ccff}
+.target-row{display:flex;align-items:center;gap:8px;margin-top:12px}
+.c-row{margin-top:13px}
+.estimate-row{
+  margin-top:13px;padding:10px 12px;border:1px solid #2a2d3c;border-radius:12px;
+  background:#14151d;color:#a7aab9;font-size:11px;line-height:1.55;
+}
+.estimate-row b{color:#d9ccff;font-weight:700}
 @media(prefers-reduced-motion:reduce){
   *{animation:none!important;transition:none!important}
 }

@@ -24,6 +24,20 @@ import {
   readHistoryFile,
   type HistoryItem,
 } from './history'
+import {
+  compressByQuality,
+  compressFormats,
+  compressToTarget,
+  estimateCompressed,
+  fitSize,
+  getCompressName,
+  savingShare,
+  TARGET_MAX_KB,
+  TARGET_MIN_KB,
+  targetBytesFrom,
+  type CompressFormat,
+  type CompressMode,
+} from './compress'
 import { getExportName, planUpscale, type OutputFormat } from './upscale'
 import './style.css'
 
@@ -99,6 +113,12 @@ function scaleOf(value: number): 2 | 4 {
   return value === 4 ? 4 : 2
 }
 
+/** Width limit from the input field: empty or broken means "keep as is". */
+function widthLimit(value: string): number {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : 0
+}
+
 type ViewerState = {
   url: string
   title: string
@@ -167,6 +187,23 @@ function App() {
   const [aiProgress, setAiProgress] = useState(0)
   const [viewer, setViewer] = useState<ViewerState | null>(null)
   const [zoom, setZoom] = useState(false)
+  const [mode, setMode] = useState<'upscale' | 'compress'>('upscale')
+  const [cFormat, setCFormat] = useState<CompressFormat>('image/jpeg')
+  const [cMode, setCMode] = useState<CompressMode>('quality')
+  const [cQuality, setCQuality] = useState(0.82)
+  const [cTarget, setCTarget] = useState('300')
+  const [cMaxWidth, setCMaxWidth] = useState('')
+  const [cEstimate, setCEstimate] = useState<number | null>(null)
+  const [cEstimating, setCEstimating] = useState(false)
+  const [cResult, setCResult] = useState<null | {
+    url: string
+    name: string
+    width: number
+    height: number
+    bytes: number
+    quality: number
+    fitted: boolean
+  }>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<HTMLElement>(null)
   const modelRef = useRef<{ key: string; model: AnyModel } | null>(null)
@@ -263,6 +300,50 @@ function App() {
     if (result) URL.revokeObjectURL(result)
   }, [result])
 
+  // The compress result owns its object URL; release the previous one on change.
+  useEffect(() => {
+    return () => {
+      if (cResult) URL.revokeObjectURL(cResult.url)
+    }
+  }, [cResult])
+
+  // Live size estimate: a trial encode after the settings stop moving.
+  useEffect(() => {
+    if (mode !== 'compress' || !image || !preview || cMode !== 'quality' || !sourceSize.width) {
+      setCEstimate(null)
+      setCEstimating(false)
+      return
+    }
+    let live = true
+    setCEstimating(true)
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const source = new Image()
+          source.src = preview
+          await source.decode()
+          const dims = fitSize(sourceSize, widthLimit(cMaxWidth))
+          const bytes = await estimateCompressed(
+            source,
+            dims.width,
+            dims.height,
+            cFormat,
+            cQuality,
+          )
+          if (live) setCEstimate(bytes)
+        } catch {
+          if (live) setCEstimate(null)
+        } finally {
+          if (live) setCEstimating(false)
+        }
+      })()
+    }, 350)
+    return () => {
+      live = false
+      clearTimeout(timer)
+    }
+  }, [mode, image, preview, sourceSize, cFormat, cQuality, cMaxWidth, cMode])
+
   // Escape closes the full-size viewer, like any other overlay.
   useEffect(() => {
     if (!viewer) return
@@ -286,7 +367,65 @@ function App() {
     setError('')
     setRetry(null)
     setResult('')
+    setCResult(null)
     setImage(file)
+  }
+
+  async function processCompress() {
+    if (!image || !preview || processing || !sourceSize.width) return
+    setProcessing(true)
+    setError('')
+    setRetry(null)
+    try {
+      const source = new Image()
+      source.src = preview
+      await source.decode()
+      const maxWidth = widthLimit(cMaxWidth)
+      let rendered: { blob: Blob; width: number; height: number; quality: number; fitted: boolean }
+      if (cMode === 'target') {
+        const kb = Number(cTarget)
+        if (!Number.isFinite(kb) || kb < TARGET_MIN_KB || kb > TARGET_MAX_KB)
+          throw new Error(
+            `Укажите размер от ${TARGET_MIN_KB} КБ до ${Math.round(TARGET_MAX_KB / 1024)} МБ.`,
+          )
+        rendered = await compressToTarget(
+          source,
+          sourceSize,
+          cFormat,
+          maxWidth,
+          targetBytesFrom(kb),
+        )
+      } else {
+        rendered = await compressByQuality(
+          source,
+          sourceSize,
+          cFormat,
+          cFormat === 'image/png' ? 1 : cQuality,
+          maxWidth,
+        )
+      }
+      setCResult({
+        url: URL.createObjectURL(rendered.blob),
+        name: getCompressName(image.name, cFormat),
+        width: rendered.width,
+        height: rendered.height,
+        bytes: rendered.blob.size,
+        quality: rendered.quality,
+        fitted: rendered.fitted,
+      })
+    } catch (reason: unknown) {
+      setError(reason instanceof Error ? reason.message : 'Не удалось сжать изображение')
+    } finally {
+      setProcessing(false)
+    }
+  }
+
+  function downloadCompressed() {
+    if (!cResult) return
+    const link = document.createElement('a')
+    link.href = cResult.url
+    link.download = cResult.name
+    link.click()
   }
 
   async function processImage() {
@@ -547,7 +686,10 @@ function App() {
   const activeWeightState = activeWeight ? weightState[activeWeight.id] : undefined
   const activeCached = activeWeightState?.state === 'cached'
   const activePreset = presets.find((entry) => entry.id === preset) ?? presets[0]
+  const activeCompressFormat = compressFormats.find((entry) => entry.id === cFormat) ?? compressFormats[0]
   const historyShare = Math.round((history.length / HISTORY_LIMIT) * 100)
+  const targetKb = Number(cTarget)
+  const targetOk = Number.isFinite(targetKb) && targetKb >= TARGET_MIN_KB && targetKb <= TARGET_MAX_KB
 
   return (
     <div className="app-shell" id="top">
@@ -565,12 +707,41 @@ function App() {
 
       <main className="main">
         <section className="intro">
-          <h1>Локальный апскейл <em>2× и 4×</em></h1>
-          <p>
-            Real-CUGAN и Real-ESRGAN считают кадр в этом браузере: изображение не
-            загружается на сервер и не покидает устройство.
-          </p>
+          {mode === 'upscale' ? (
+            <>
+              <h1>Локальный апскейл <em>2× и 4×</em></h1>
+              <p>
+                Real-CUGAN и Real-ESRGAN считают кадр в этом браузере: изображение не
+                загружается на сервер и не покидает устройство.
+              </p>
+            </>
+          ) : (
+            <>
+              <h1>Сжатие фото <em>локально</em></h1>
+              <p>
+                Выберите формат, ширину или нужный размер файла. Предполагаемый размер
+                считаем до обработки. Изображение не покидает устройство.
+              </p>
+            </>
+          )}
         </section>
+
+        <nav className="mode-tabs" aria-label="Инструмент">
+          <button
+            className={`mode-tab ${mode === 'upscale' ? 'selected' : ''}`}
+            type="button"
+            onClick={() => setMode('upscale')}
+          >
+            Увеличить
+          </button>
+          <button
+            className={`mode-tab ${mode === 'compress' ? 'selected' : ''}`}
+            type="button"
+            onClick={() => setMode('compress')}
+          >
+            Сжать
+          </button>
+        </nav>
 
         {error && (
           <div role="alert" className="error-banner">
@@ -597,7 +768,9 @@ function App() {
           <div className="card-head">
             <div>
               <span className="kicker">ИЗОБРАЖЕНИЕ</span>
-              <h2 className="card-title">Что увеличиваем</h2>
+              <h2 className="card-title">
+                {mode === 'upscale' ? 'Что увеличиваем' : 'Что сжимаем'}
+              </h2>
             </div>
             <span className="kicker">PNG · JPG · WEBP</span>
           </div>
@@ -641,6 +814,159 @@ function App() {
           />
         </section>
 
+        {mode === 'compress' && (
+          <section className="card">
+            <div className="setting-label">
+              <span>ФОРМАТ</span>
+              <small>{activeCompressFormat.note}</small>
+            </div>
+            <div className="preset-row is-three">
+              {compressFormats.map((entry) => (
+                <button
+                  key={entry.id}
+                  className={`choice ${cFormat === entry.id ? 'selected' : ''}`}
+                  type="button"
+                  onClick={() => setCFormat(entry.id)}
+                >
+                  {entry.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="setting-divider" />
+
+            <div className="setting-label">
+              <span>ШИРИНА</span>
+              <small>
+                Если фото шире — уменьшим с сохранением пропорций. Пусто — оставить
+                исходный размер.
+              </small>
+            </div>
+            <div className="inline-field">
+              <input
+                type="number"
+                min="64"
+                inputMode="numeric"
+                placeholder="как есть"
+                value={cMaxWidth}
+                onChange={(event) => setCMaxWidth(event.target.value)}
+              />
+              <span>px</span>
+            </div>
+            <div className="quick-chips">
+              {['1080', '1280', '1920', '2048'].map((value) => (
+                <button
+                  key={value}
+                  className={`chip ${cMaxWidth === value ? 'selected' : ''}`}
+                  type="button"
+                  onClick={() => setCMaxWidth(cMaxWidth === value ? '' : value)}
+                >
+                  {value} px
+                </button>
+              ))}
+            </div>
+
+            <div className="setting-divider" />
+
+            <div className="setting-label">
+              <span>РЕЖИМ</span>
+              <small>
+                {cMode === 'quality'
+                  ? 'Качество задаёте вручную — примерный размер посчитаем сразу.'
+                  : 'Нужный размер файла — подберём максимальное качество и при необходимости уменьшим ширину.'}
+              </small>
+            </div>
+            <div className="preset-row">
+              <button
+                className={`choice ${cMode === 'quality' ? 'selected' : ''}`}
+                type="button"
+                onClick={() => setCMode('quality')}
+              >
+                Качество
+              </button>
+              <button
+                className={`choice ${cMode === 'target' ? 'selected' : ''}`}
+                type="button"
+                onClick={() => setCMode('target')}
+              >
+                Нужный размер
+              </button>
+            </div>
+
+            {cMode === 'quality' ? (
+              cFormat === 'image/png' ? (
+                <p className="compact-note">
+                  PNG сохраняется без потерь: качество не меняется, размер уменьшает только
+                  ширина выше.
+                </p>
+              ) : (
+                <label className="alpha-row c-row">
+                  <span>
+                    Качество
+                    <small>Больше — чище картинка и тяжелее файл.</small>
+                  </span>
+                  <input
+                    type="range"
+                    min="0.3"
+                    max="0.95"
+                    step="0.01"
+                    value={cQuality}
+                    onChange={(event) => setCQuality(Number(event.target.value))}
+                  />
+                  <b>{Math.round(cQuality * 100)}%</b>
+                </label>
+              )
+            ) : (
+              <div className="target-row">
+                <input
+                  type="number"
+                  min={TARGET_MIN_KB}
+                  max={TARGET_MAX_KB}
+                  inputMode="numeric"
+                  value={cTarget}
+                  onChange={(event) => setCTarget(event.target.value)}
+                />
+                <span>КБ</span>
+              </div>
+            )}
+
+            <div className="estimate-row" role="status">
+              {cMode === 'target' ? (
+                targetOk ? (
+                  <>
+                    Цель: <b>{Math.round(targetKb)} КБ</b> · качество и ширина подберутся под
+                    цель автоматически
+                  </>
+                ) : (
+                  `Укажите размер от ${TARGET_MIN_KB} КБ до ${Math.round(TARGET_MAX_KB / 1024)} МБ.`
+                )
+              ) : cEstimating ? (
+                'Считаем предполагаемый размер…'
+              ) : cEstimate !== null && image ? (
+                <>
+                  Примерно <b>{formatBytes(cEstimate)}</b> · было {formatBytes(image.size)} ·{' '}
+                  экономия {savingShare(image.size, cEstimate)}%
+                </>
+              ) : image ? (
+                'Предполагаемый размер появится здесь.'
+              ) : (
+                'Сначала выберите изображение.'
+              )}
+            </div>
+
+            <button
+              className="button button-primary block process-button"
+              type="button"
+              disabled={!image || processing || (cMode === 'target' && !targetOk)}
+              onClick={() => void processCompress()}
+            >
+              <Icon name="layers" /> {processing ? 'Сжимаем…' : 'Сжать изображение'}
+            </button>
+            {!image && <p className="button-hint">Сначала выберите изображение</p>}
+          </section>
+        )}
+
+        {mode === 'upscale' && (
         <section className="card">
           <div className="setting-label">
             <span>ТИП КОНТЕНТА</span>
@@ -784,8 +1110,56 @@ function App() {
             </p>
           )}
         </section>
+        )}
 
-        {result && (
+        {mode === 'compress' && cResult && (
+          <section className="card result-card">
+            <div className="card-head">
+              <div>
+                <span className="kicker">РЕЗУЛЬТАТ</span>
+                <h2 className="card-title">Было и стало</h2>
+              </div>
+              <button className="button button-ghost small" type="button" onClick={downloadCompressed}>
+                <Icon name="download" /> Скачать
+              </button>
+            </div>
+            <div className="comparison">
+              <figure>
+                <img src={preview} alt="Оригинал" />
+                <figcaption>
+                  Было · {sourceSize.width} × {sourceSize.height} · {formatBytes(image?.size || 0)}
+                </figcaption>
+              </figure>
+              <figure>
+                <button
+                  className="figure-zoom"
+                  type="button"
+                  onClick={() =>
+                    openViewer(cResult.url, `${cResult.name} · ${formatBytes(cResult.bytes)}`)
+                  }
+                >
+                  <img src={cResult.url} alt="Сжатый результат" />
+                </button>
+                <figcaption>
+                  Стало · {cResult.width} × {cResult.height} · {formatBytes(cResult.bytes)}
+                </figcaption>
+              </figure>
+            </div>
+            <p className="result-note">
+              {cResult.bytes <= (image?.size || 0)
+                ? `Файл меньше на ${savingShare(image?.size || 0, cResult.bytes)}% (${formatBytes(image?.size || 0)} → ${formatBytes(cResult.bytes)}).`
+                : `Файл получился больше исходного (${formatBytes(image?.size || 0)} → ${formatBytes(cResult.bytes)}). Попробуйте WebP или меньшее качество.`}{' '}
+              {cFormat === 'image/png'
+                ? 'PNG сохранён без потерь.'
+                : `Качество кодирования: ${Math.round(cResult.quality * 100)}%.`}{' '}
+              {cResult.fitted
+                ? ''
+                : 'Уложиться в цель не удалось даже при сильном уменьшении — выберите размер побольше или формат WebP.'}
+            </p>
+          </section>
+        )}
+
+        {mode === 'upscale' && result && (
           <section className="card result-card">
             <div className="card-head">
               <div>
@@ -838,6 +1212,7 @@ function App() {
           </section>
         )}
 
+        {mode === 'upscale' && (
         <section className="card compact">
           <div className="card-head">
             <span className="stat-label"><Icon name="clock" /> ИСТОРИЯ</span>
@@ -919,7 +1294,9 @@ function App() {
             </div>
           )}
         </section>
+        )}
 
+        {mode === 'upscale' && (
         <section className="card compact">
           <div className="card-head">
             <span className="stat-label"><Icon name="layers" /> МОДЕЛИ</span>
@@ -981,6 +1358,7 @@ function App() {
             работает.
           </p>
         </section>
+        )}
 
         <footer className="foot">
           <span>NoYume Upscale · всё считается на устройстве</span>
