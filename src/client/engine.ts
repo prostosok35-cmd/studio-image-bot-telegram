@@ -2,16 +2,16 @@ import type { OutputFormat } from './upscale'
 
 /**
  * The AI layer is isolated behind this module: an engine receives a decoded
- * source and returns pixels. Two engines exist — Canvas (browser resampling)
- * and Real-CUGAN through ONNX Runtime Web — and every result names the one that
- * actually produced it.
+ * source and returns pixels. Canvas (browser resampling), Real-CUGAN (anime)
+ * and Real-ESRGAN (photos) through ONNX Runtime Web — and every result names
+ * the one that actually produced it.
  */
 export type EngineId = 'canvas' | 'onnx-webgpu' | 'onnx-wasm'
 
 export const engineLabels: Record<EngineId, string> = {
   canvas: 'Canvas (интерполяция браузера)',
-  'onnx-webgpu': 'Real-CUGAN · WebGPU',
-  'onnx-wasm': 'Real-CUGAN · WASM',
+  'onnx-webgpu': 'Нейросеть · WebGPU',
+  'onnx-wasm': 'Нейросеть · WASM',
 }
 
 export type RenderRequest = {

@@ -10,6 +10,22 @@ export type ModelScale = 2 | 4
 /** Real-CUGAN ships one file per denoise strength; v1 pins the two ends. */
 export type PresetId = 'clean' | 'denoise'
 
+/** What the user is upscaling: anime art or a real photo. */
+export type ContentKind = 'anime' | 'photo'
+
+export const contentKinds: { id: ContentKind; label: string; note: string }[] = [
+  {
+    id: 'anime',
+    label: 'Аниме и рисунки',
+    note: 'Real-CUGAN: чистые линии, без размытия краёв.',
+  },
+  {
+    id: 'photo',
+    label: 'Фото',
+    note: 'Real-ESRGAN: лица, текстуры, шумные кадры.',
+  },
+]
+
 export type Preset = {
   id: PresetId
   label: string
@@ -38,8 +54,12 @@ export type WeightSpec = {
   name: string
   scale: ModelScale
   preset: PresetId
-  /** Value for the model's scalar `alpha` input (Real-CUGAN enhancement strength). */
+  /** anime = Real-CUGAN, photo = Real-ESRGAN. */
+  kind: ContentKind
+  /** Value for the model's scalar `alpha` input (Real-CUGAN only). */
   alpha: number
+  /** The file outputs 4× but the tool ships 2×: upscale 4×, then halve. */
+  postDownscale?: 2
   bytes: number
   sha256: string
   url: string
@@ -51,6 +71,10 @@ const HUGGING_FACE =
   'https://huggingface.co/Hoshino-Yumetsuki/Real-CUGAN-ONNX/resolve/main/weights_v3'
 
 const LICENSE = 'Real-CUGAN — MIT (bilibili/ailab); ONNX-конвертация сообщества'
+const ESRGAN_LICENSE = 'Real-ESRGAN — BSD-3-Clause (xinntao); ONNX-конвертация сообщества'
+
+const ESRGAN_FACE =
+  'https://huggingface.co/julienkay/Real-ESRGAN-onnx/resolve/main/onnx'
 
 /**
  * Real-CUGAN v3 exported to ONNX by the community: inputs `image` (float32
@@ -63,6 +87,7 @@ export const realCuganWeights: WeightSpec[] = [
     name: 'Real-CUGAN 2× · без шумоподавления',
     scale: 2,
     preset: 'clean',
+    kind: 'anime',
     alpha: 1,
     bytes: 5_167_293,
     sha256: 'c107edbafdeb493c39cfb3f0091822cba61476eb6cffdaa76c8d4caefec00279',
@@ -75,6 +100,7 @@ export const realCuganWeights: WeightSpec[] = [
     name: 'Real-CUGAN 2× · сильное шумоподавление',
     scale: 2,
     preset: 'denoise',
+    kind: 'anime',
     alpha: 1,
     bytes: 5_167_292,
     sha256: 'f21b389477dc0b5d6a65aa8870f32c73482b2d655d7d46675260c49a505bcb5c',
@@ -87,6 +113,7 @@ export const realCuganWeights: WeightSpec[] = [
     name: 'Real-CUGAN 4× · без шумоподавления',
     scale: 4,
     preset: 'clean',
+    kind: 'anime',
     alpha: 1,
     bytes: 5_657_844,
     sha256: '81fc75880ffe82e8cc5aacefa422dc4d61272dd854c0bbcde73eb3c9eb8f35e9',
@@ -99,6 +126,7 @@ export const realCuganWeights: WeightSpec[] = [
     name: 'Real-CUGAN 4× · сильное шумоподавление',
     scale: 4,
     preset: 'denoise',
+    kind: 'anime',
     alpha: 1,
     bytes: 5_657_843,
     sha256: '2a0d4d6908eb7593a83bb5c21000805dc11b39869068a194da1d30210df301cd',
@@ -108,12 +136,78 @@ export const realCuganWeights: WeightSpec[] = [
   },
 ]
 
+/**
+ * Real-ESRGAN for real photos. Both files take a dynamic NCHW float32 image
+ * in 0…1 and return float32 in 0…1 scaled 4×; neither has an alpha input.
+ * Sizes and digests are pinned from the published files.
+ */
+export const realEsrganWeights: WeightSpec[] = [
+  {
+    id: 'realesrgan-4x-general',
+    name: 'Real-ESRGAN 4× · универсальная',
+    scale: 4,
+    preset: 'clean',
+    kind: 'photo',
+    alpha: 1,
+    bytes: 2_452_487,
+    sha256: '2320f29a244ab02758a81283d627d9d86f4f7621da18f3ff51f48ceff4856a8a',
+    url: `${ESRGAN_FACE}/realesr-general-x4v3.onnx`,
+    license: ESRGAN_LICENSE,
+    note: 'Лёгкая и быстрая: обычные фотографии, лица и текстуры.',
+  },
+  {
+    id: 'realesrgan-4x-plus',
+    name: 'Real-ESRGAN 4× · максимум качества',
+    scale: 4,
+    preset: 'denoise',
+    kind: 'photo',
+    alpha: 1,
+    bytes: 33_732_421,
+    sha256: '249541812cd304f157c230e5019e2710c3ae91204e7f5bb292cd792b4a44cd0d',
+    url: `${ESRGAN_FACE}/RealESRGAN_x4plus.onnx`,
+    license: ESRGAN_LICENSE,
+    note: 'Тяжелее и медленнее: сильный шум и сжатие, максимум деталей.',
+  },
+  {
+    id: 'realesrgan-2x-general',
+    name: 'Real-ESRGAN 2× · универсальная',
+    scale: 2,
+    preset: 'clean',
+    kind: 'photo',
+    alpha: 1,
+    postDownscale: 2,
+    bytes: 2_452_487,
+    sha256: '2320f29a244ab02758a81283d627d9d86f4f7621da18f3ff51f48ceff4856a8a',
+    url: `${ESRGAN_FACE}/realesr-general-x4v3.onnx`,
+    license: ESRGAN_LICENSE,
+    note: 'Тот же файл, что 4×: считает крупнее и аккуратно уменьшает вдвое.',
+  },
+  {
+    id: 'realesrgan-2x-plus',
+    name: 'Real-ESRGAN 2× · максимум качества',
+    scale: 2,
+    preset: 'denoise',
+    kind: 'photo',
+    alpha: 1,
+    postDownscale: 2,
+    bytes: 33_732_421,
+    sha256: '249541812cd304f157c230e5019e2710c3ae91204e7f5bb292cd792b4a44cd0d',
+    url: `${ESRGAN_FACE}/RealESRGAN_x4plus.onnx`,
+    license: ESRGAN_LICENSE,
+    note: 'Тот же файл, что 4×: максимум деталей, затем точный спуск до 2×.',
+  },
+]
+
+export const allWeights: WeightSpec[] = [...realCuganWeights, ...realEsrganWeights]
+
 export function weightFor(
   scale: ModelScale,
   preset: PresetId = 'clean',
+  kind: ContentKind = 'anime',
 ): WeightSpec | undefined {
-  return realCuganWeights.find(
-    (weight) => weight.scale === scale && weight.preset === preset,
+  return allWeights.find(
+    (weight) =>
+      weight.scale === scale && weight.preset === preset && weight.kind === kind,
   )
 }
 

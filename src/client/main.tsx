@@ -2,14 +2,16 @@ import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Session } from '../shared/types'
 import { downloadWeight, findCached, readCached, removeCached } from './ai/cache'
-import { openCugan, upscaleWithCugan, type CuganModel } from './ai/cugan'
+import { openModel, type AnyModel } from './ai/model'
 import { createWeightKeeper } from './ai/ensure'
 import { detectGpu, loadOrt, ORT_VERSION, type GpuInfo } from './ai/runtime'
 import {
+  contentKinds,
+  allWeights,
   formatBytes,
   presets,
-  realCuganWeights,
   weightFor,
+  type ContentKind,
   type PresetId,
   type WeightSpec,
 } from './ai/spec'
@@ -148,6 +150,7 @@ function App() {
   const [resultEngine, setResultEngine] = useState('')
   const [resultEngineId, setResultEngineId] = useState<EngineId>('canvas')
   const [scale, setScale] = useState<2 | 4>(2)
+  const [kind, setKind] = useState<ContentKind>('anime')
   const [preset, setPreset] = useState<PresetId>('clean')
   const [alpha, setAlpha] = useState(1)
   const [format, setFormat] = useState<OutputFormat>('image/png')
@@ -166,7 +169,7 @@ function App() {
   const [zoom, setZoom] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<HTMLElement>(null)
-  const modelRef = useRef<{ key: string; model: CuganModel } | null>(null)
+  const modelRef = useRef<{ key: string; model: AnyModel } | null>(null)
   const keeperRef = useRef(
     createWeightKeeper({
       findCached: (id) => findCached(id),
@@ -218,7 +221,7 @@ function App() {
     let live = true
     void detectGpu().then((info) => live && setGpu(info))
     void Promise.all(
-      realCuganWeights.map(async (spec) => ({ id: spec.id, hit: await findCached(spec.id) })),
+      allWeights.map(async (spec) => ({ id: spec.id, hit: await findCached(spec.id) })),
     ).then((entries) => {
       if (!live) return
       setWeightState((current) => {
@@ -304,7 +307,7 @@ function App() {
       const plan = planUpscale(sourcePixels, scale)
       if (!plan.allowed) throw new Error(plan.reason)
 
-      const spec = weightFor(scale, preset)
+      const spec = weightFor(scale, preset, kind)
       let rendered: { blob: Blob; width: number; height: number }
       let engine: EngineId = 'canvas'
       let engineName = engineLabels.canvas
@@ -332,14 +335,13 @@ function App() {
           setAiProgress(0)
           modelRef.current = {
             key,
-            model: await openCugan(ort, weights, spec, { useWebGPU }),
+            model: await openModel(ort, weights, spec, { useWebGPU }),
           }
         }
-        const pixels = await upscaleWithCugan(
+        const pixels = await modelRef.current.model.run(
           source,
           sourcePixels.width,
           sourcePixels.height,
-          modelRef.current.model,
           {
             tile: 192,
             overlap: 12,
@@ -348,7 +350,9 @@ function App() {
           },
         )
         engine = modelRef.current.model.backend === 'webgpu' ? 'onnx-webgpu' : 'onnx-wasm'
-        engineName = `${engineLabels[engine]} · alpha ${alpha.toFixed(2)}`
+        engineName = `${engineLabels[engine]} · ${spec.name}${
+          spec.kind === 'anime' ? ` · alpha ${alpha.toFixed(2)}` : ''
+        }`
         rendered = await renderPixels(pixels, format, quality, engine)
       } else {
         rendered = await renderCanvas({
@@ -379,6 +383,7 @@ function App() {
         format: formatLabel(format),
         engine,
         modelKind: spec ? spec.name : engineLabels.canvas,
+        kind: spec?.kind,
       }
       setHistory((current) => [item, ...current].slice(0, HISTORY_LIMIT))
       // The result image is kept too, so history can show and re-download it.
@@ -537,7 +542,8 @@ function App() {
   }
 
   const displayName = session?.user?.firstName || session?.user?.username || 'гость'
-  const activeWeight = weightFor(scale, preset)
+  const activeWeight = weightFor(scale, preset, kind)
+  const activeKind = contentKinds.find((entry) => entry.id === kind) ?? contentKinds[0]
   const activeWeightState = activeWeight ? weightState[activeWeight.id] : undefined
   const activeCached = activeWeightState?.state === 'cached'
   const activePreset = presets.find((entry) => entry.id === preset) ?? presets[0]
@@ -561,8 +567,8 @@ function App() {
         <section className="intro">
           <h1>Локальный апскейл <em>2× и 4×</em></h1>
           <p>
-            Real-CUGAN считает кадр в этом браузере: изображение не загружается на сервер
-            и не покидает устройство.
+            Real-CUGAN и Real-ESRGAN считают кадр в этом браузере: изображение не
+            загружается на сервер и не покидает устройство.
           </p>
         </section>
 
@@ -636,6 +642,25 @@ function App() {
         </section>
 
         <section className="card">
+          <div className="setting-label">
+            <span>ТИП КОНТЕНТА</span>
+            <small>{activeKind.note}</small>
+          </div>
+          <div className="preset-row">
+            {contentKinds.map((entry) => (
+              <button
+                key={entry.id}
+                className={`choice ${kind === entry.id ? 'selected' : ''}`}
+                type="button"
+                onClick={() => setKind(entry.id)}
+              >
+                {entry.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="setting-divider" />
+
           <div className="setting-label">
             <span>ПРЕСЕТ</span>
             <small>{activePreset.note}</small>
@@ -904,7 +929,7 @@ function App() {
             Файлы с Hugging Face, проверяются по размеру и SHA-256 и остаются в кэше браузера.
             Модель нужного пресета скачивается при обработке.
           </p>
-          {realCuganWeights.map((spec) => {
+          {allWeights.map((spec) => {
             const state = weightState[spec.id]
             const busy = state?.state === 'busy'
             const ready = state?.state === 'cached'
@@ -951,8 +976,9 @@ function App() {
             )
           })}
           <p className="compact-note">
-            {gpu?.message ?? 'Проверяем поддержку WebGPU…'} Отдельной фото-модели (Real-ESRGAN)
-            пока нет: оба пресета — Real-CUGAN для аниме и иллюстраций.
+            {gpu?.message ?? 'Проверяем поддержку WebGPU…'} Для аниме — Real-CUGAN,
+            для фото — Real-ESRGAN; выбор типа контента выше решает, какая модель
+            работает.
           </p>
         </section>
 

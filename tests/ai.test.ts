@@ -7,13 +7,15 @@ import {
   planTiles,
   progressShare,
   realCuganWeights,
+  realEsrganWeights,
+  allWeights,
   weightFor,
 } from '../src/client/ai/spec'
 import { ORT_VERSION } from '../src/client/ai/runtime'
 
 describe('weight manifest', () => {
   test('every shipped weight is pinned to a size and a digest', () => {
-    for (const weight of realCuganWeights) {
+    for (const weight of allWeights) {
       expect(isTrustedWeight(weight)).toBe(true)
       expect(weight.url.startsWith('https://')).toBe(true)
       expect(weight.sha256).toMatch(/^[0-9a-f]{64}$/)
@@ -31,6 +33,19 @@ describe('weight manifest', () => {
       expect(clean?.sha256).not.toBe(denoise?.sha256)
     }
     expect(realCuganWeights).toHaveLength(4)
+    expect(realEsrganWeights).toHaveLength(4)
+  })
+
+  test('photo presets resolve to Real-ESRGAN files, anime to Real-CUGAN', () => {
+    expect(weightFor(2, 'clean', 'photo')?.id).toBe('realesrgan-2x-general')
+    expect(weightFor(2, 'denoise', 'photo')?.id).toBe('realesrgan-2x-plus')
+    expect(weightFor(2, 'clean', 'photo')?.postDownscale).toBe(2)
+    expect(weightFor(4, 'clean', 'photo')?.url).toContain('realesr-general-x4v3')
+    expect(weightFor(4, 'denoise', 'photo')?.url).toContain('x4plus')
+    expect(weightFor(4, 'clean', 'anime')?.url).toContain('Real-CUGAN-ONNX')
+    expect(allWeights.every((weight) => weight.kind === 'anime' || weight.kind === 'photo')).toBe(
+      true,
+    )
   })
 
   test('the chosen preset, not the label, decides the file', () => {

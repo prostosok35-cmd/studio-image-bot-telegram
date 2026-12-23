@@ -10,6 +10,8 @@ export type HistoryItem = {
   format: string
   engine: string
   modelKind?: string
+  /** Content kind the user picked: anime (Real-CUGAN) or photo (Real-ESRGAN). */
+  kind?: 'anime' | 'photo'
   /** False for records saved before result images were kept on the device. */
   hasFile?: boolean
 }
