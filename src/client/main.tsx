@@ -64,6 +64,37 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return body
 }
 
+/**
+ * Decodes an image from a Blob or URL string into a CanvasImageSource.
+ * createImageBitmap supports more formats (HEIC, AVIF, TIFF) than
+ * HTMLImageElement.decode(), which fails in some WebViews.
+ */
+async function decodeImage(source: Blob | string): Promise<{
+  bitmap: CanvasImageSource & { width: number; height: number }
+  close: () => void
+}> {
+  const blob = typeof source === 'string' ? await fetch(source).then((r) => r.blob()) : source
+  try {
+    const bm = await createImageBitmap(blob)
+    return {
+      bitmap: bm as unknown as CanvasImageSource & { width: number; height: number },
+      close: () => bm.close(),
+    }
+  } catch {
+    // Fallback for browsers where createImageBitmap fails
+    const url = typeof source === 'string' ? source : URL.createObjectURL(blob)
+    const img = new Image()
+    img.src = url
+    await img.decode()
+    return {
+      bitmap: img as unknown as CanvasImageSource & { width: number; height: number },
+      close: () => {
+        if (typeof source !== 'string') URL.revokeObjectURL(url)
+      },
+    }
+  }
+}
+
 type IconName =
   | 'spark'
   | 'layers'
@@ -442,14 +473,13 @@ function App() {
     setError('')
     setRetry(null)
     setRuntimeError('')
-    const sourceUrl = URL.createObjectURL(image)
+    let bitmap: ImageBitmap | null = null
     try {
-      const source = new Image()
-      source.src = sourceUrl
-      await source.decode()
+      bitmap = await createImageBitmap(image)
+      const source = bitmap as unknown as CanvasImageSource
       const sourcePixels = {
-        width: source.naturalWidth,
-        height: source.naturalHeight,
+        width: bitmap.width,
+        height: bitmap.height,
       }
       const plan = planUpscale(sourcePixels, scale)
       if (!plan.allowed) throw new Error(plan.reason)
@@ -542,7 +572,7 @@ function App() {
           : 'Не удалось обработать изображение',
       )
     } finally {
-      URL.revokeObjectURL(sourceUrl)
+      bitmap?.close()
       setProcessing(false)
       setAiProgress(0)
     }
