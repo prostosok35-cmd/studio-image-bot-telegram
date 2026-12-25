@@ -271,6 +271,16 @@ function App() {
     quality: number
     fitted: boolean
   }>(null)
+  const [batchFiles, setBatchFiles] = useState<File[]>([])
+  const [batchResults, setBatchResults] = useState<{
+    url: string
+    name: string
+    exportName: string
+    width: number
+    height: number
+  }[]>([])
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null)
+  const batchUrlsRef = useRef<string[]>([])
   const inputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<HTMLElement>(null)
   const modelRef = useRef<{ key: string; model: AnyModel } | null>(null)
@@ -383,6 +393,14 @@ function App() {
     }
   }, [cResult])
 
+  // Release batch result URLs on unmount.
+  useEffect(() => {
+    return () => {
+      for (const url of batchUrlsRef.current) URL.revokeObjectURL(url)
+      batchUrlsRef.current = []
+    }
+  }, [])
+
   // Live size estimate: a trial encode after the settings stop moving.
   useEffect(() => {
     if (mode !== 'compress' || !image || !preview || cMode !== 'quality' || !sourceSize.width) {
@@ -436,7 +454,7 @@ function App() {
   }, [viewer])
 
   function chooseFile(file?: File) {
-    if (!file) return
+    if (!file || processing) return
     if (!file.type.startsWith('image/')) {
       setError('Выберите файл изображения')
       return
@@ -445,7 +463,32 @@ function App() {
     setRetry(null)
     setResult('')
     setCResult(null)
+    clearBatchResults()
+    setBatchFiles([])
     setImage(file)
+  }
+
+  function chooseFiles(files: FileList | null) {
+    if (!files || files.length === 0 || processing) return
+    const valid = Array.from(files).filter((f) => f.type.startsWith('image/'))
+    if (valid.length === 0) {
+      setError('Выберите файлы изображений')
+      return
+    }
+    setError('')
+    setRetry(null)
+    setResult('')
+    setCResult(null)
+    clearBatchResults()
+    setImage(null)
+    setBatchFiles(valid)
+  }
+
+  function clearBatchResults() {
+    for (const url of batchUrlsRef.current) URL.revokeObjectURL(url)
+    batchUrlsRef.current = []
+    setBatchResults([])
+    setBatchProgress(null)
   }
 
   async function processCompress() {
@@ -503,6 +546,162 @@ function App() {
     const link = document.createElement('a')
     link.href = cResult.url
     link.download = cResult.name
+    link.click()
+  }
+
+  async function upscaleOne(file: File): Promise<{
+    blob: Blob
+    width: number
+    height: number
+    engine: EngineId
+    engineName: string
+    sourceWidth: number
+    sourceHeight: number
+    spec: WeightSpec | null
+  }> {
+    const safe = await safeSource(file)
+    try {
+      const source = safe.source
+      const sourcePixels = { width: safe.width, height: safe.height }
+      const plan = planUpscale(sourcePixels, scale)
+      if (!plan.allowed) throw new Error(plan.reason)
+
+      const spec = weightFor(scale, preset, kind)
+      let ort = null
+      try {
+        ort = await loadOrt()
+      } catch (reason: unknown) {
+        setRuntimeError(reason instanceof Error ? reason.message : 'ONNX Runtime недоступен')
+      }
+
+      if (ort && spec) {
+        const weights = await loadModel(spec)
+        const useWebGPU = backend === 'webgpu' && Boolean(gpu?.webgpu)
+        const key = `${spec.id}:${useWebGPU ? 'webgpu' : 'wasm'}`
+        if (modelRef.current?.key !== key) {
+          setAiProgress(0)
+          modelRef.current = {
+            key,
+            model: await openModel(ort, weights, spec, { useWebGPU }),
+          }
+        }
+        const pixels = await modelRef.current.model.run(
+          source,
+          sourcePixels.width,
+          sourcePixels.height,
+          {
+            tile: 192,
+            overlap: 12,
+            alpha,
+            onProgress: (done, total) => setAiProgress(total ? done / total : 0),
+          },
+        )
+        const engine: EngineId =
+          modelRef.current.model.backend === 'webgpu' ? 'onnx-webgpu' : 'onnx-wasm'
+        const engineName = `${engineLabels[engine]} · ${spec.name}${
+          spec.kind === 'anime' ? ` · alpha ${alpha.toFixed(2)}` : ''
+        }`
+        const rendered = await renderPixels(pixels, format, quality, engine)
+        return {
+          blob: rendered.blob,
+          width: rendered.width,
+          height: rendered.height,
+          engine,
+          engineName,
+          sourceWidth: sourcePixels.width,
+          sourceHeight: sourcePixels.height,
+          spec,
+        }
+      }
+
+      const rendered = await renderCanvas({
+        source,
+        width: plan.size.width,
+        height: plan.size.height,
+        format,
+        quality,
+      })
+      return {
+        blob: rendered.blob,
+        width: rendered.width,
+        height: rendered.height,
+        engine: 'canvas',
+        engineName: engineLabels.canvas,
+        sourceWidth: sourcePixels.width,
+        sourceHeight: sourcePixels.height,
+        spec: spec ?? null,
+      }
+    } finally {
+      safe.close()
+    }
+  }
+
+  async function processBatch() {
+    if (batchFiles.length === 0 || processing) return
+    setProcessing(true)
+    setError('')
+    setRetry(null)
+    clearBatchResults()
+    setBatchProgress({ done: 0, total: batchFiles.length })
+    const failed: string[] = []
+    try {
+      for (let index = 0; index < batchFiles.length; index++) {
+        const file = batchFiles[index]
+        try {
+          const rendered = await upscaleOne(file)
+          const exportName = getExportName(file.name, scale, format)
+          const url = URL.createObjectURL(rendered.blob)
+          batchUrlsRef.current.push(url)
+          setBatchResults((current) => [
+            ...current,
+            {
+              url,
+              name: file.name,
+              exportName,
+              width: rendered.width,
+              height: rendered.height,
+            },
+          ])
+          const item: HistoryItem = {
+            id: crypto.randomUUID(),
+            hasFile: true,
+            name: file.name,
+            date: new Date().toISOString(),
+            sourceWidth: rendered.sourceWidth,
+            sourceHeight: rendered.sourceHeight,
+            resultWidth: rendered.width,
+            resultHeight: rendered.height,
+            scale,
+            format: formatLabel(format),
+            engine: rendered.engine,
+            modelKind: rendered.spec ? rendered.spec.name : engineLabels.canvas,
+            kind: rendered.spec?.kind,
+          }
+          setHistory((current) => [item, ...current].slice(0, HISTORY_LIMIT))
+          await addHistory(item, rendered.blob).catch(() => undefined)
+        } catch (reason: unknown) {
+          failed.push(
+            `${file.name}: ${reason instanceof Error ? reason.message : 'ошибка'}`,
+          )
+        }
+        setBatchProgress({ done: index + 1, total: batchFiles.length })
+        setAiProgress(0)
+      }
+    } finally {
+      setProcessing(false)
+      setAiProgress(0)
+      setBatchProgress(null)
+    }
+    if (failed.length)
+      setError(
+        `Не удалось обработать ${failed.length} из ${batchFiles.length}: ${failed.join('; ')}`,
+      )
+  }
+
+  function downloadBatchResult(item: { url: string; exportName: string }) {
+    const link = document.createElement('a')
+    link.href = item.url
+    link.download = item.exportName
     link.click()
   }
 
@@ -709,6 +908,8 @@ function App() {
   }
 
   function openViewer(url: string, title: string, file?: ViewerState['file'], owned = false) {
+    // Release a previous viewer-owned URL before replacing the viewer state.
+    if (viewer?.owned) URL.revokeObjectURL(viewer.url)
     setViewer({ url, title, file, owned })
     setZoom(false)
   }
@@ -870,16 +1071,27 @@ function App() {
             <span className="kicker">PNG · JPG · WEBP</span>
           </div>
           <button
-            className={`upload-zone ${preview ? 'has-image' : ''}`}
+            className={`upload-zone ${preview || batchFiles.length ? 'has-image' : ''}`}
             type="button"
             onClick={() => inputRef.current?.click()}
             onDragOver={(event) => event.preventDefault()}
             onDrop={(event) => {
               event.preventDefault()
-              chooseFile(event.dataTransfer.files[0])
+              if (mode === 'upscale' && event.dataTransfer.files.length > 1) {
+                chooseFiles(event.dataTransfer.files)
+              } else {
+                chooseFile(event.dataTransfer.files[0])
+              }
             }}
           >
-            {preview ? (
+            {batchFiles.length > 0 ? (
+              <>
+                <span className="upload-icon"><Icon name="layers" /></span>
+                <b>Выбрано файлов: {batchFiles.length}</b>
+                <span>{batchFiles.map((file) => file.name).join(', ')}</span>
+                <span className="change-image">Изменить</span>
+              </>
+            ) : preview ? (
               <>
                 <img className="image-preview" src={preview} alt="Предпросмотр выбранного изображения" />
                 <span className="image-info">
@@ -905,7 +1117,12 @@ function App() {
             className="visually-hidden"
             type="file"
             accept="image/*"
-            onChange={(event) => chooseFile(event.target.files?.[0])}
+            multiple={mode === 'upscale'}
+            onChange={(event) => {
+              if (mode === 'upscale') chooseFiles(event.target.files)
+              else chooseFile(event.target.files?.[0])
+              event.target.value = ''
+            }}
           />
         </section>
 
@@ -1185,19 +1402,25 @@ function App() {
           <button
             className="button button-primary block process-button"
             type="button"
-            disabled={!image || processing}
-            onClick={() => void processImage()}
+            disabled={(!image && batchFiles.length === 0) || processing}
+            onClick={() => (batchFiles.length > 0 ? void processBatch() : void processImage())}
           >
             <Icon name="spark" />{' '}
             {processing
-              ? activeWeightState?.state === 'busy'
-                ? `Скачиваем модель… ${Math.round(activeWeightState.progress * 100)}%`
-                : aiProgress
-                  ? `Обрабатываем локально… ${Math.round(aiProgress * 100)}%`
-                  : 'Обрабатываем локально…'
-              : 'Увеличить изображение'}
+              ? batchProgress
+                ? `Обрабатываем ${batchProgress.done} из ${batchProgress.total}…`
+                : activeWeightState?.state === 'busy'
+                  ? `Скачиваем модель… ${Math.round(activeWeightState.progress * 100)}%`
+                  : aiProgress
+                    ? `Обрабатываем локально… ${Math.round(aiProgress * 100)}%`
+                    : 'Обрабатываем локально…'
+              : batchFiles.length > 0
+                ? `Увеличить ${batchFiles.length} фото`
+                : 'Увеличить изображение'}
           </button>
-          {!image && <p className="button-hint">Сначала выберите изображение</p>}
+          {!image && batchFiles.length === 0 && (
+            <p className="button-hint">Сначала выберите изображение</p>
+          )}
           {activeWeight && (
             <p className="model-hint">
               {activeWeight.name} · {formatBytes(activeWeight.bytes)} ·{' '}
@@ -1250,6 +1473,56 @@ function App() {
               {cResult.fitted
                 ? ''
                 : 'Уложиться в цель не удалось даже при сильном уменьшении — выберите размер побольше или формат WebP.'}
+            </p>
+          </section>
+        )}
+
+        {mode === 'upscale' && batchResults.length > 0 && (
+          <section className="card result-card">
+            <div className="card-head">
+              <div>
+                <span className="kicker">ПАКЕТНЫЙ РЕЗУЛЬТАТ</span>
+                <h2 className="card-title">Готово: {batchResults.length} из {batchFiles.length}</h2>
+              </div>
+            </div>
+            <div className="history-list">
+              {batchResults.map((item) => (
+                <div className="history-item" key={item.url}>
+                  <button
+                    className="history-thumb-button"
+                    type="button"
+                    onClick={() => openViewer(item.url, item.name)}
+                    aria-label={`Открыть ${item.name}`}
+                  >
+                    <img className="history-thumb" src={item.url} alt="" />
+                  </button>
+                  <div className="history-body">
+                    <b>{item.name}</b>
+                    <small>
+                      {item.width} × {item.height} · {scale}× · {formatLabel(format)}
+                    </small>
+                    <div className="history-actions">
+                      <button
+                        className="button button-ghost small"
+                        type="button"
+                        onClick={() => openViewer(item.url, item.name)}
+                      >
+                        <Icon name="image" /> Открыть
+                      </button>
+                      <button
+                        className="button button-ghost small"
+                        type="button"
+                        onClick={() => downloadBatchResult(item)}
+                      >
+                        <Icon name="download" /> Скачать
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <p className="result-hint">
+              Файлы обработаны по очереди. Нажмите «Скачать» у каждого файла.
             </p>
           </section>
         )}
