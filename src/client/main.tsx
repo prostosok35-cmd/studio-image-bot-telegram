@@ -95,6 +95,38 @@ async function decodeImage(source: Blob | string): Promise<{
   }
 }
 
+/**
+ * Decodes any image file into a clean canvas-based source.
+ * Drawing through an offscreen canvas strips EXIF orientation and colour
+ * profiles that cause "The source image could not be decoded" in some WebViews,
+ * even for standard JPEG files.
+ */
+async function safeSource(file: File): Promise<{
+  source: CanvasImageSource
+  width: number
+  height: number
+  close: () => void
+}> {
+  const decoded = await decodeImage(file)
+  const w = decoded.bitmap.width
+  const h = decoded.bitmap.height
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = canvas.getContext('2d')!
+  ctx.drawImage(decoded.bitmap as unknown as CanvasImageSource, 0, 0)
+  decoded.close()
+  return {
+    source: canvas as unknown as CanvasImageSource,
+    width: w,
+    height: h,
+    close: () => {
+      canvas.width = 0
+      canvas.height = 0
+    },
+  }
+}
+
 type IconName =
   | 'spark'
   | 'layers'
@@ -325,13 +357,18 @@ function App() {
     }
     const url = URL.createObjectURL(image)
     setPreview(url)
-    const element = new Image()
-    element.onload = () =>
-      setSourceSize({ width: element.naturalWidth, height: element.naturalHeight })
-    element.src = url
+    let cancelled = false
+    void safeSource(image).then((safe) => {
+      if (!cancelled) {
+        setSourceSize({ width: safe.width, height: safe.height })
+        safe.close()
+      }
+    }).catch(() => {
+      if (!cancelled) setSourceSize({ width: 0, height: 0 })
+    })
     return () => {
+      cancelled = true
       URL.revokeObjectURL(url)
-      element.onload = null
     }
   }, [image])
 
@@ -357,10 +394,10 @@ function App() {
     setCEstimating(true)
     const timer = setTimeout(() => {
       void (async () => {
-        let bitmap: ImageBitmap | null = null
+        let safe: Awaited<ReturnType<typeof safeSource>> | null = null
         try {
-          bitmap = await createImageBitmap(image)
-          const source = bitmap as unknown as CanvasImageSource
+          safe = await safeSource(image)
+          const source = safe.source
           const dims = fitSize(sourceSize, widthLimit(cMaxWidth))
           const bytes = await estimateCompressed(
             source,
@@ -373,7 +410,7 @@ function App() {
         } catch {
           if (live) setCEstimate(null)
         } finally {
-          bitmap?.close()
+          safe?.close()
           if (live) setCEstimating(false)
         }
       })()
@@ -416,10 +453,10 @@ function App() {
     setProcessing(true)
     setError('')
     setRetry(null)
-    let bitmap: ImageBitmap | null = null
+    let safe: Awaited<ReturnType<typeof safeSource>> | null = null
     try {
-      bitmap = await createImageBitmap(image)
-      const source = bitmap as unknown as CanvasImageSource
+      safe = await safeSource(image)
+      const source = safe.source
       const maxWidth = widthLimit(cMaxWidth)
       let rendered: { blob: Blob; width: number; height: number; quality: number; fitted: boolean }
       if (cMode === 'target') {
@@ -456,7 +493,7 @@ function App() {
     } catch (reason: unknown) {
       setError(reason instanceof Error ? reason.message : 'Не удалось сжать изображение')
     } finally {
-      bitmap?.close()
+      safe?.close()
       setProcessing(false)
     }
   }
@@ -475,13 +512,13 @@ function App() {
     setError('')
     setRetry(null)
     setRuntimeError('')
-    let bitmap: ImageBitmap | null = null
+    let safe: Awaited<ReturnType<typeof safeSource>> | null = null
     try {
-      bitmap = await createImageBitmap(image)
-      const source = bitmap as unknown as CanvasImageSource
+      safe = await safeSource(image)
+      const source = safe.source
       const sourcePixels = {
-        width: bitmap.width,
-        height: bitmap.height,
+        width: safe.width,
+        height: safe.height,
       }
       const plan = planUpscale(sourcePixels, scale)
       if (!plan.allowed) throw new Error(plan.reason)
@@ -574,7 +611,7 @@ function App() {
           : 'Не удалось обработать изображение',
       )
     } finally {
-      bitmap?.close()
+      safe?.close()
       setProcessing(false)
       setAiProgress(0)
     }
