@@ -357,10 +357,10 @@ function App() {
     setCEstimating(true)
     const timer = setTimeout(() => {
       void (async () => {
+        let bitmap: ImageBitmap | null = null
         try {
-          const source = new Image()
-          source.src = preview
-          await source.decode()
+          bitmap = await createImageBitmap(image)
+          const source = bitmap as unknown as CanvasImageSource
           const dims = fitSize(sourceSize, widthLimit(cMaxWidth))
           const bytes = await estimateCompressed(
             source,
@@ -373,6 +373,7 @@ function App() {
         } catch {
           if (live) setCEstimate(null)
         } finally {
+          bitmap?.close()
           if (live) setCEstimating(false)
         }
       })()
@@ -415,10 +416,10 @@ function App() {
     setProcessing(true)
     setError('')
     setRetry(null)
+    let bitmap: ImageBitmap | null = null
     try {
-      const source = new Image()
-      source.src = preview
-      await source.decode()
+      bitmap = await createImageBitmap(image)
+      const source = bitmap as unknown as CanvasImageSource
       const maxWidth = widthLimit(cMaxWidth)
       let rendered: { blob: Blob; width: number; height: number; quality: number; fitted: boolean }
       if (cMode === 'target') {
@@ -455,6 +456,7 @@ function App() {
     } catch (reason: unknown) {
       setError(reason instanceof Error ? reason.message : 'Не удалось сжать изображение')
     } finally {
+      bitmap?.close()
       setProcessing(false)
     }
   }
