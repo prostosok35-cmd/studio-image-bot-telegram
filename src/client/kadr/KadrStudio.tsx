@@ -16,6 +16,7 @@ import {
   ratioFor,
   trimWindow,
   clamp,
+  type Size,
 } from './math'
 import {
   adjustedSize,
@@ -29,6 +30,8 @@ import {
   type PhotoFormat,
 } from './render'
 import { detectPhotoMarks, detectVideoMarks, type Mark, type VideoFrame } from './watermark'
+import TrimTimeline from './TrimTimeline'
+import { makeZip, uniqueNames } from './zip'
 import './kadr.css'
 
 type QueueItem = {
@@ -46,6 +49,8 @@ type QueueItem = {
   trimStartMs: number
   trimEndMs: number
   adjust: Adjust
+  /** Own output size set by the user; null means "follow the shared template". */
+  customSize: Size | null
   marks: Mark[]
   scanned: boolean
   scanBusy: boolean
@@ -227,9 +232,17 @@ export default function KadrStudio() {
   const [playing, setPlaying] = useState(false)
   const [photoFormat] = useState<PhotoFormat>('image/jpeg')
   const [message, setMessage] = useState('')
+  // "all" edits the shared format; "one" saves a separate size for the active file.
+  const [sizeScope, setSizeScope] = useState<'all' | 'one'>('all')
+  const [oneSizeText, setOneSizeText] = useState('')
+  const [batchScan, setBatchScan] = useState<{ done: number; total: number } | null>(null)
   const [exporting, setExporting] = useState(false)
   const [exportDone, setExportDone] = useState(0)
   const [exportTotal, setExportTotal] = useState(0)
+  const [zipping, setZipping] = useState(false)
+  // Gesture hint on the stage; it disappears after the first drag.
+  const [showHint, setShowHint] = useState(true)
+  const resultsRef = useRef<HTMLElement>(null)
 
   const inputRef = useRef<HTMLInputElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -242,6 +255,10 @@ export default function KadrStudio() {
   const pointersRef = useRef(new Map<number, { x: number; y: number }>())
   const pinchRef = useRef<{ distance: number; zoom: number } | null>(null)
   const dragRef = useRef<{ x: number; y: number } | null>(null)
+  // Tap on the stage toggles playback, like kadr-crop: only when the finger
+  // did not move more than a tap threshold and it was a single finger.
+  const tapRef = useRef<{ x: number; y: number } | null>(null)
+  const movedRef = useRef(false)
   const lastTimeSync = useRef(0)
   const currentMsRef = useRef(0)
   const exportAbortRef = useRef<AbortController | null>(null)
@@ -254,9 +271,21 @@ export default function KadrStudio() {
   const templateRatio = template.width / template.height
   const out = outputSizeExact(template.width, template.height)
   const active = items.find((item) => item.id === activeId) ?? null
+  const activeSize = active
+    ? outputSizeExact((active.customSize ?? template).width, (active.customSize ?? template).height)
+    : out
   itemsRef.current = items
   activeRef.current = active
   currentMsRef.current = currentMs
+
+  useEffect(() => {
+    setShowHint(true)
+    // A new file starts with the shared format; its own size is opt-in.
+    const item = itemsRef.current.find((entry) => entry.id === activeId)
+    const size = item?.customSize ?? lastValidTemplate.current
+    setOneSizeText(`${size.width}x${size.height}`)
+    setSizeScope('all')
+  }, [activeId])
 
   useEffect(() => {
     try {
@@ -272,7 +301,12 @@ export default function KadrStudio() {
 
   function updateActive(patch: Partial<QueueItem>) {
     const id = activeRef.current?.id
-    if (id) updateItem(id, patch)
+    if (!id) return
+    // A new crop or color change makes the previous export stale.
+    const touched = ['zoom', 'panX', 'panY', 'adjust', 'trimStartMs', 'trimEndMs', 'customSize'].some(
+      (key) => key in patch,
+    )
+    updateItem(id, touched ? { ...patch, status: 'idle', progress: 0 } : patch)
   }
 
   /** Loads a photo source for the active photo item. */
@@ -456,6 +490,7 @@ export default function KadrStudio() {
             trimStartMs: 0,
             trimEndMs: durationMs,
             adjust: { ...neutralAdjust },
+            customSize: null,
             marks: [],
             scanned: false,
             scanBusy: false,
@@ -492,6 +527,7 @@ export default function KadrStudio() {
             trimStartMs: 0,
             trimEndMs: 0,
             adjust: { ...neutralAdjust },
+            customSize: null,
             marks: [],
             scanned: false,
             scanBusy: false,
@@ -524,9 +560,30 @@ export default function KadrStudio() {
 
   function applyRatio(label: string) {
     const ratio = ratioFor(label).value
+    if (sizeScope === 'one' && items.length > 1 && activeRef.current) {
+      const base = activeRef.current.customSize ?? template
+      const width = clamp(Math.round(base.width / 2) * 2, 144, 3840)
+      const height = clamp(Math.round(width / ratio / 2) * 2, 144, 3840)
+      updateActive({ customSize: { width, height } })
+      setOneSizeText(`${width}x${height}`)
+      return
+    }
     const width = clamp(Math.round(template.width / 2) * 2, 144, 3840)
     const height = clamp(Math.round(width / ratio / 2) * 2, 144, 3840)
     setSizeText(`${width}x${height}`)
+  }
+
+  /** Typing a size for one file keeps the last valid value while text is broken. */
+  function setOneSize(text: string) {
+    setOneSizeText(text)
+    const parsed = parseCustomSize(text)
+    if (parsed) updateActive({ customSize: parsed })
+  }
+
+  /** Output size for one queue item: its own size or the shared template. */
+  function sizeFor(item: QueueItem): Size {
+    const base = item.customSize ?? template
+    return outputSizeExact(base.width, base.height)
   }
 
   function resetCrop() {
@@ -537,7 +594,15 @@ export default function KadrStudio() {
     const item = activeRef.current
     if (!item) return
     const { zoom, panX, panY } = item
-    setItems((current) => current.map((entry) => ({ ...entry, zoom, panX, panY })))
+    setItems((current) =>
+      current.map((entry) => ({
+        ...entry,
+        zoom,
+        panX,
+        panY,
+        status: entry.status === 'done' ? 'idle' : entry.status,
+      })),
+    )
   }
 
   function setZoom(next: number) {
@@ -561,8 +626,17 @@ export default function KadrStudio() {
   }
 
   function onPointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {
-    event.currentTarget.setPointerCapture(event.pointerId)
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    } catch {
+      // A synthetic or already-ended pointer cannot be captured; gestures still work.
+    }
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY })
+    if (pointersRef.current.size === 1) {
+      setShowHint(false)
+      tapRef.current = { x: event.clientX, y: event.clientY }
+      movedRef.current = false
+    }
     if (pointersRef.current.size === 2) {
       const [a, b] = [...pointersRef.current.values()]
       pinchRef.current = { distance: Math.hypot(a.x - b.x, a.y - b.y), zoom: activeRef.current?.zoom ?? 1 }
@@ -577,6 +651,10 @@ export default function KadrStudio() {
     const canvas = canvasRef.current
     if (!item || !canvas || !pointersRef.current.has(event.pointerId)) return
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY })
+
+    if (tapRef.current && Math.hypot(event.clientX - tapRef.current.x, event.clientY - tapRef.current.y) > 7) {
+      movedRef.current = true
+    }
 
     if (pointersRef.current.size === 2 && pinchRef.current) {
       const [a, b] = [...pointersRef.current.values()]
@@ -615,7 +693,12 @@ export default function KadrStudio() {
   function onPointerUp(event: ReactPointerEvent<HTMLCanvasElement>) {
     pointersRef.current.delete(event.pointerId)
     if (pointersRef.current.size < 2) pinchRef.current = null
-    if (pointersRef.current.size === 0) dragRef.current = null
+    if (pointersRef.current.size === 0) {
+      dragRef.current = null
+      // A clean single-finger tap plays or pauses, like kadr-crop.
+      if (tapRef.current && !movedRef.current && activeRef.current?.kind === 'video') togglePlay()
+      tapRef.current = null
+    }
   }
 
   function onWheel(event: ReactWheelEvent<HTMLCanvasElement>) {
@@ -660,11 +743,11 @@ export default function KadrStudio() {
     }
   }
 
-  async function scanActive() {
-    const item = activeRef.current
-    if (!item || item.scanBusy) return
-    setMessage('')
-    updateItem(item.id, { scanBusy: true })
+  /** Scans one queue item and returns how many candidate marks it found. */
+  async function scanItem(id: string): Promise<number> {
+    const item = itemsRef.current.find((entry) => entry.id === id)
+    if (!item || item.scanBusy) return 0
+    updateItem(id, { scanBusy: true })
     try {
       let marks: Mark[] = []
       if (item.kind === 'photo') {
@@ -679,13 +762,21 @@ export default function KadrStudio() {
         video.muted = true
         video.preload = 'auto'
         await waitEvent(video, 'loadedmetadata', 'Видео не открылось для сканирования')
-        const durationMs = Math.min(item.durationMs, Math.round(video.duration * 1000))
-        const count = 8
+        const fullMs = Math.min(item.durationMs, Math.round(video.duration * 1000))
+        // Scan the chosen segment, not the whole clip: the user only exports it.
+        let [scanStart, scanEnd] = trimWindow(item.trimStartMs, item.trimEndMs, fullMs)
+        if (scanEnd - scanStart < 1000) {
+          scanStart = 0
+          scanEnd = fullMs
+        }
+        const scanLen = Math.max(1, scanEnd - scanStart)
+        // More samples on long clips, capped so the scan stays quick on a phone.
+        const count = clamp(Math.round(scanLen / 1500), 8, 12)
         const frames: VideoFrame[] = []
         let analysisDims: { w: number; h: number } | null = null
         for (let index = 0; index < count; index += 1) {
-          const timeMs = Math.round((durationMs * (index + 0.5)) / count)
-          await seekVideo(video, timeMs / 1000)
+          const timeMs = Math.round(scanStart + (scanLen * (index + 0.5)) / count)
+          await seekVideo(video, Math.min(timeMs, Math.max(0, fullMs - 20)) / 1000)
           const analysis = analysisLuma(video, item.width, item.height, item.adjust, 180)
           if (!analysis) continue
           analysisDims = { w: analysis.w, h: analysis.h }
@@ -693,18 +784,54 @@ export default function KadrStudio() {
         }
         releaseVideo(video)
         if (analysisDims)
-          marks = detectVideoMarks(frames, analysisDims.w, analysisDims.h, durationMs)
+          marks = detectVideoMarks(frames, analysisDims.w, analysisDims.h, scanEnd)
       }
-      updateItem(item.id, { marks, scanned: true, scanBusy: false })
+      updateItem(id, { marks, scanned: true, scanBusy: false })
+      return marks.length
+    } catch (reason) {
+      updateItem(id, { scanBusy: false })
+      throw reason
+    }
+  }
+
+  async function scanActive() {
+    const item = activeRef.current
+    if (!item || item.scanBusy) return
+    setMessage('')
+    try {
+      const count = await scanItem(item.id)
       setMessage(
-        marks.length
-          ? `Найдено знаков: ${marks.length}. Это подсказка — проверьте рамки глазами.`
-          : 'Знаки не найдены. Если знак есть, попробуйте кадр с ним крупнее.',
+        count
+          ? `Найдено знаков: ${count}. Это подсказка — проверьте рамки глазами.`
+          : 'Знаки не найдены. Если знак есть, попробуйте другой отрезок или кадр крупнее.',
       )
     } catch (reason) {
-      updateItem(item.id, { scanBusy: false })
       setMessage(reason instanceof Error ? reason.message : 'Сканер не смог обработать файл')
     }
+  }
+
+  /** Batch scan: every file in the queue, one after another. */
+  async function scanAll() {
+    if (batchScan) return
+    const queue = itemsRef.current
+    if (!queue.length) return
+    setMessage('')
+    setBatchScan({ done: 0, total: queue.length })
+    let withMarks = 0
+    for (let index = 0; index < queue.length; index += 1) {
+      try {
+        if ((await scanItem(queue[index].id)) > 0) withMarks += 1
+      } catch {
+        // One broken file must not stop the batch scan.
+      }
+      setBatchScan({ done: index + 1, total: queue.length })
+    }
+    setBatchScan(null)
+    setMessage(
+      withMarks
+        ? `Проверено файлов: ${queue.length}. Со знаками: ${withMarks}. Откройте файл, чтобы увидеть рамки на ленте и в кадре.`
+        : `Проверено файлов: ${queue.length}. Знаки не найдены.`,
+    )
   }
 
   function dismissMark(markId: string) {
@@ -751,6 +878,8 @@ export default function KadrStudio() {
         const oriented = adjustedSize(item.width, item.height, item.adjust.rotation)
         const rect = cropRect(oriented.width, oriented.height, templateRatio, item.zoom, item.panX, item.panY)
         const crop = cropPixels(rect, oriented.width, oriented.height)
+        // Each file can have its own output size; the shared template is the default.
+        const size = sizeFor(item)
         if (item.kind === 'photo') {
           const image = new Image()
           image.src = item.url
@@ -761,8 +890,8 @@ export default function KadrStudio() {
             sourceHeight: item.height,
             crop,
             adjust: item.adjust,
-            outW: out.width,
-            outH: out.height,
+            outW: size.width,
+            outH: size.height,
             format: photoFormat,
             quality: 0.92,
           })
@@ -772,7 +901,7 @@ export default function KadrStudio() {
             status: 'done',
             progress: 1,
             outputUrl: URL.createObjectURL(blob),
-            outputName: `${fileBase(item.name)}-${out.width}x${out.height}.jpg`,
+            outputName: `${fileBase(item.name)}-${size.width}x${size.height}.jpg`,
             outputSize: blob.size,
           })
         } else {
@@ -785,8 +914,8 @@ export default function KadrStudio() {
             trimEndMs: endMs,
             crop,
             adjust: item.adjust,
-            outW: out.width,
-            outH: out.height,
+            outW: size.width,
+            outH: size.height,
             onProgress: (() => {
               let lastAt = 0
               return (share: number) => {
@@ -804,7 +933,7 @@ export default function KadrStudio() {
             status: 'done',
             progress: 1,
             outputUrl: URL.createObjectURL(result.blob),
-            outputName: `${fileBase(item.name)}-${out.width}x${out.height}.${result.extension}`,
+            outputName: `${fileBase(item.name)}-${size.width}x${size.height}.${result.extension}`,
             outputSize: result.blob.size,
             silent: result.silent,
           })
@@ -825,6 +954,53 @@ export default function KadrStudio() {
     }
     setExporting(false)
     setMessage(abortRef.current ? 'Экспорт остановлен. Готовые файлы остались ниже.' : '')
+    if (!abortRef.current)
+      setTimeout(
+        () => resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+        150,
+      )
+  }
+
+  /** Saves every finished file: one archive for many files, a direct file for one. */
+  async function downloadFinished() {
+    const ready = itemsRef.current.filter((item) => item.status === 'done' && item.outputUrl)
+    if (!ready.length || zipping) return
+    setZipping(true)
+    setMessage('')
+    const save = (blob: Blob, name: string) => {
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = name
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      // The browser needs the URL until the download starts.
+      setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    }
+    try {
+      if (ready.length === 1) {
+        const only = ready[0]
+        const blob = await (await fetch(only.outputUrl!)).blob()
+        save(blob, only.outputName ?? only.name)
+        setMessage('Файл сохранён.')
+        return
+      }
+      const names = uniqueNames(ready.map((item) => item.outputName ?? item.name))
+      const files: { name: string; data: Uint8Array }[] = []
+      for (let index = 0; index < ready.length; index += 1) {
+        const blob = await (await fetch(ready[index].outputUrl!)).blob()
+        files.push({ name: names[index], data: new Uint8Array(await blob.arrayBuffer()) })
+      }
+      save(makeZip(files), `kadr-${ready.length}-${pluralFiles(ready.length)}.zip`)
+      setMessage(`Архив с файлами: ${ready.length}. Скачивание началось.`)
+    } catch (reason) {
+      setMessage(
+        reason instanceof Error ? `Не удалось собрать архив: ${reason.message}` : 'Не удалось собрать архив',
+      )
+    } finally {
+      setZipping(false)
+    }
   }
 
   function cancelExport() {
@@ -841,67 +1017,87 @@ export default function KadrStudio() {
   const marksInFrame = active && ratioActive
     ? active.marks.filter((mark) => mark.enabled && !excludesMark(ratioActive, mark))
     : []
+  function pluralFiles(count: number): string {
+    const last = count % 10
+    const tens = count % 100
+    if (last === 1 && tens !== 11) return 'файл'
+    if (last >= 2 && last <= 4 && (tens < 10 || tens >= 20)) return 'файла'
+    return 'файлов'
+  }
+
   const finished = items.filter((item) => item.status === 'done' || item.status === 'error')
+  const readyCount = finished.filter((item) => item.status === 'done' && item.outputUrl).length
+  const scopeOne = items.length > 1 && sizeScope === 'one'
+  const shownSize = scopeOne && active ? activeSize : out
 
   return (
     <div className="kadr">
-      <section className="card">
-        <div className="card-head">
-          <div>
-            <span className="kicker">КАДР</span>
-            <h2 className="card-title">Видео и фото</h2>
-          </div>
-          <span className="kicker">ЛОКАЛЬНО</span>
-        </div>
-        <p className="compact-note">
-          Один шаблон на всю очередь: обрежьте видео или фото под формат, поправьте кадр
-          жестами, найдите знаки и скачайте готовые файлы. Файлы не покидают устройство.
-        </p>
-        <button className="button button-primary block" type="button" onClick={() => inputRef.current?.click()}>
-          ＋ Добавить видео или фото
-        </button>
-        <input
-          ref={inputRef}
-          className="visually-hidden"
-          type="file"
-          accept="video/*,image/*"
-          multiple
-          onChange={(event) => {
-            void addFiles(event.target.files)
-            event.target.value = ''
-          }}
-        />
-        {items.length > 0 && (
-          <div className="kadr-queue">
+      <input
+        ref={inputRef}
+        className="visually-hidden"
+        type="file"
+        accept="video/*,image/*"
+        multiple
+        onChange={(event) => {
+          void addFiles(event.target.files)
+          event.target.value = ''
+        }}
+      />
+
+      <section className="card kadr-top">
+        {items.length === 0 ? (
+          <button className="kadr-add" type="button" onClick={() => inputRef.current?.click()}>
+            <span className="kadr-add-ico">＋</span>
+            <b>Добавить видео или фото</b>
+            <small>Можно сразу несколько · файлы не уходят с устройства</small>
+          </button>
+        ) : (
+          <div className="kadr-strip" role="list">
             {items.map((item, index) => (
               <div
                 key={item.id}
-                className={`kadr-queue-item ${item.id === activeId ? 'is-active' : ''}`}
+                className={`kadr-tile ${item.id === activeId ? 'is-active' : ''}`}
+                role="listitem"
               >
                 <button
-                  className="kadr-queue-pick"
+                  className="kadr-tile-pick"
                   type="button"
                   onClick={() => setActiveId(item.id)}
                 >
-                  <span className="kadr-queue-num">{index + 1}</span>
-                  <span className="kadr-queue-body">
-                    <b>{item.name}</b>
-                    <small>
-                      {item.kind === 'video' ? 'Видео' : 'Фото'} · {item.width} × {item.height}
-                      {item.kind === 'video' ? ` · ${formatTime(item.durationMs)}` : ''} ·{' '}
-                      {formatBytes(item.file.size)}
-                    </small>
-                    {item.status === 'rendering' && (
-                      <div className="progress kadr-queue-progress">
-                        <span style={{ width: `${Math.round(item.progress * 100)}%` }} />
-                      </div>
+                  <span className="kadr-tile-thumb">
+                    {item.kind === 'photo' ? (
+                      <img src={item.url} alt="" />
+                    ) : item.thumbs[0] ? (
+                      <img src={item.thumbs[0]} alt="" />
+                    ) : (
+                      <span className="kadr-tile-blank">▶</span>
                     )}
-                    {item.status === 'done' && <small className="kadr-ok">Готово · {item.outputName}</small>}
-                    {item.status === 'error' && <small className="kadr-err">{item.exportError}</small>}
+                    <span className="kadr-tile-num">{index + 1}</span>
+                    {item.scanBusy && <span className="kadr-tile-warn is-scan">…</span>}
+                    {!item.scanBusy && item.scanned && item.marks.some((mark) => mark.enabled) && (
+                      <span className="kadr-tile-warn" title="Найдены водяные знаки">
+                        {item.marks.filter((mark) => mark.enabled).length}
+                      </span>
+                    )}
+                    {item.status === 'rendering' && (
+                      <span
+                        className="kadr-tile-progress"
+                        style={{ width: `${Math.round(item.progress * 100)}%` }}
+                      />
+                    )}
+                    {item.status === 'done' && <span className="kadr-tile-badge is-ok">✓</span>}
+                    {item.status === 'error' && <span className="kadr-tile-badge is-err">!</span>}
+                  </span>
+                  <span className="kadr-tile-name">{item.name}</span>
+                  <span className="kadr-tile-meta">
+                    {item.kind === 'video'
+                      ? `Видео · ${formatTime(item.durationMs)}`
+                      : `Фото · ${item.width}×${item.height}`}
+                    {item.customSize ? ' · свой размер' : ''}
                   </span>
                 </button>
                 <button
-                  className="kadr-remove"
+                  className="kadr-tile-x"
                   type="button"
                   aria-label={`Убрать ${item.name}`}
                   onClick={() => removeItem(item.id)}
@@ -910,355 +1106,460 @@ export default function KadrStudio() {
                 </button>
               </div>
             ))}
+            <button
+              className="kadr-tile kadr-tile-add"
+              type="button"
+              onClick={() => inputRef.current?.click()}
+            >
+              <span className="kadr-add-ico">＋</span>
+              <small>Добавить</small>
+            </button>
           </div>
         )}
-        {message && <p className="hint-banner kadr-message">{message}</p>}
-      </section>
 
-      {active && orientedActive && ratioActive && (
-        <>
-          <section className="card">
-            <div className="setting-label">
-              <span>ШАБЛОН</span>
-              <small>Размер и пропорция для всех файлов очереди. Выход: {out.width} × {out.height} px.</small>
+        {active && orientedActive && ratioActive && (
+          <div className="kadr-format">
+            {items.length > 1 && (
+              <div className="kadr-scope" role="group" aria-label="К каким файлам применить размер">
+                <button
+                  type="button"
+                  className={sizeScope === 'all' ? 'is-on' : ''}
+                  onClick={() => setSizeScope('all')}
+                >
+                  Все файлы
+                </button>
+                <button
+                  type="button"
+                  className={sizeScope === 'one' ? 'is-on' : ''}
+                  onClick={() => {
+                    const base = active.customSize ?? template
+                    setOneSizeText(`${base.width}x${base.height}`)
+                    setSizeScope('one')
+                  }}
+                >
+                  Только этот
+                </button>
+              </div>
+            )}
+            <div className="kadr-format-head">
+              <span className="kadr-label">
+                {scopeOne
+                  ? 'Размер этого файла'
+                  : items.length > 1
+                    ? 'Формат для всех файлов'
+                    : 'Размер файла'}
+              </span>
+              <b>
+                {shownSize.width} × {shownSize.height} px
+              </b>
             </div>
             <div className="kadr-ratios">
               {RATIOS.map((ratio) => (
                 <button
                   key={ratio.label}
                   type="button"
-                  className={`chip ${Math.abs(templateRatio - ratio.value) < 0.01 ? 'selected' : ''}`}
+                  className={`kadr-ratio ${Math.abs(shownSize.width / shownSize.height - ratio.value) < 0.01 ? 'is-on' : ''}`}
                   onClick={() => applyRatio(ratio.label)}
                 >
                   {ratio.label}
                 </button>
               ))}
             </div>
-            <div className="inline-field">
-              <input
-                type="text"
-                inputMode="numeric"
-                placeholder="1080x1080"
-                value={sizeText}
-                onChange={(event) => setSizeText(event.target.value)}
-              />
-              <span>px · от 144 до 3840</span>
-            </div>
-            {!parseCustomSize(sizeText) && (
-              <p className="button-hint kadr-left">Формат «1080x1080» — показываем последний верный размер.</p>
-            )}
-          </section>
-
-          <section className="card">
-            <div className="card-head">
-              <div>
-                <span className="kicker">ПРЕВЬЮ</span>
-                <h2 className="card-title">{active.name}</h2>
+            <details className="kadr-fold kadr-fold-plain">
+              <summary>
+                <span>Свой размер</span>
+                <small>
+                  {shownSize.width} × {shownSize.height}
+                </small>
+              </summary>
+              <div className="kadr-fold-body">
+                <div className="inline-field">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="1080x1080"
+                    value={scopeOne ? oneSizeText : sizeText}
+                    onChange={(event) => {
+                      if (scopeOne) setOneSize(event.target.value)
+                      else setSizeText(event.target.value)
+                    }}
+                  />
+                  <span>px · от 144 до 3840</span>
+                </div>
+                {!(scopeOne ? parseCustomSize(oneSizeText) : parseCustomSize(sizeText)) && (
+                  <p className="button-hint kadr-left">
+                    Формат «1080x1080» — показываем последний верный размер.
+                  </p>
+                )}
+                {scopeOne && active.customSize && (
+                  <button
+                    className="kadr-link"
+                    type="button"
+                    onClick={() => {
+                      updateActive({ customSize: null })
+                      setSizeScope('all')
+                    }}
+                  >
+                    Вернуть общий размер
+                  </button>
+                )}
               </div>
-              <button className="button button-ghost small" type="button" onClick={cropToAll}>
-                Кадр ко всем
-              </button>
-            </div>
-            <div className="kadr-stage" ref={stageRef}>
-              <canvas
-                ref={canvasRef}
-                className="kadr-canvas"
-                onPointerDown={onPointerDown}
-                onPointerMove={onPointerMove}
-                onPointerUp={onPointerUp}
-                onPointerCancel={onPointerUp}
-                onWheel={onWheel}
-              />
-            </div>
-            <p className="result-hint">
-              Тяните кадр пальцем или мышью, масштаб — щипком, колесом или кнопками. Кадр не
-              выходит за границы исходника, поэтому чёрных полей не будет.
-            </p>
-            <video
-              ref={videoRef}
-              src={activeVideoUrl ?? undefined}
-              className="visually-hidden"
-              playsInline
-              preload="auto"
-            />
-
-            <div className="kadr-transport">
-              {active.kind === 'video' && (
-                <button className="button button-ghost small" type="button" onClick={togglePlay}>
-                  {playing ? '❚❚ Пауза' : '▶ Играть'}
+            </details>
+            {scopeOne && (
+              <p className="kadr-note kadr-note-tight">
+                Этот файл выйдет в своём размере, остальные — в общем.
+              </p>
+            )}
+            {!scopeOne && active.customSize && items.length > 1 && (
+              <p className="kadr-note kadr-note-tight">
+                У файла «{active.name}» свой размер — общий его не меняет.{' '}
+                <button
+                  className="kadr-link"
+                  type="button"
+                  onClick={() => updateActive({ customSize: null })}
+                >
+                  Вернуть общий
                 </button>
-              )}
-              <button className="button button-ghost small" type="button" onClick={() => setZoom(active.zoom / 1.2)}>
+              </p>
+            )}
+          </div>
+        )}
+
+        {message && <p className="hint-banner kadr-message">{message}</p>}
+      </section>
+
+      {active && orientedActive && ratioActive && (
+        <section className="card kadr-preview">
+          <div className="card-head">
+            <div className="kadr-preview-title">
+              <span className="kadr-label">Превью</span>
+              <h2 className="card-title">{active.name}</h2>
+            </div>
+            {items.length > 1 && (
+              <button className="kadr-mini-btn" type="button" onClick={cropToAll}>
+                Ко всем
+              </button>
+            )}
+          </div>
+          <div className="kadr-stage" ref={stageRef}>
+            <canvas
+              ref={canvasRef}
+              className="kadr-canvas"
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerUp}
+              onWheel={onWheel}
+            />
+            {showHint && <span className="kadr-stage-hint">Двигайте · щипок — масштаб</span>}
+          </div>
+          <video
+            ref={videoRef}
+            src={activeVideoUrl ?? undefined}
+            className="visually-hidden"
+            playsInline
+            preload="auto"
+          />
+
+          <div className="kadr-transport">
+            {active.kind === 'video' && (
+              <button
+                className="kadr-play"
+                type="button"
+                onClick={togglePlay}
+                aria-label={playing ? 'Пауза' : 'Играть'}
+              >
+                {playing ? '❚❚' : '▶'}
+              </button>
+            )}
+            <div className="kadr-zoom">
+              <button
+                className="kadr-round"
+                type="button"
+                onClick={() => setZoom(active.zoom / 1.2)}
+                aria-label="Уменьшить кадр"
+              >
                 −
               </button>
-              <span className="kadr-zoom-value">{active.zoom.toFixed(2)}×</span>
-              <button className="button button-ghost small" type="button" onClick={() => setZoom(active.zoom * 1.2)}>
+              <span>{active.zoom.toFixed(2)}×</span>
+              <button
+                className="kadr-round"
+                type="button"
+                onClick={() => setZoom(active.zoom * 1.2)}
+                aria-label="Увеличить кадр"
+              >
                 ＋
               </button>
-              <button className="button button-ghost small" type="button" onClick={resetCrop}>
-                Сбросить кадр
-              </button>
             </div>
+            <button className="kadr-reset" type="button" onClick={resetCrop}>
+              Сбросить
+            </button>
+          </div>
 
-            {active.kind === 'video' && (
-              <>
-                <div className="setting-divider" />
-                <div className="setting-label">
-                  <span>ОТРЕЗОК ПО ВРЕМЕНИ</span>
-                  <small>
-                    {formatTime(active.trimStartMs)} — {formatTime(active.trimEndMs)} из{' '}
-                    {formatTime(active.durationMs)} · сейчас {formatTime(currentMs)}
-                  </small>
-                </div>
-                {active.thumbs.length > 0 && (
-                  <div className="kadr-film">
-                    {active.thumbs.map((thumb, index) => (
-                      <img key={index} src={thumb} alt="" />
-                    ))}
-                    <span
-                      className="kadr-film-window"
-                      style={{
-                        left: `${(active.trimStartMs / Math.max(1, active.durationMs)) * 100}%`,
-                        width: `${((active.trimEndMs - active.trimStartMs) / Math.max(1, active.durationMs)) * 100}%`,
-                      }}
-                    />
-                    <span
-                      className="kadr-film-head"
-                      style={{ left: `${(currentMs / Math.max(1, active.durationMs)) * 100}%` }}
-                    />
-                  </div>
+          {active.kind === 'video' && (
+            <TrimTimeline
+              durationMs={active.durationMs}
+              startMs={active.trimStartMs}
+              endMs={active.trimEndMs || active.durationMs}
+              thumbs={active.thumbs}
+              currentMs={currentMs}
+              marks={active.marks}
+              playing={playing}
+              onScrubStart={() => {
+                videoRef.current?.pause()
+                setPlaying(false)
+              }}
+              onChange={(start, end) =>
+                updateActive({ trimStartMs: start, trimEndMs: end })
+              }
+              onCommit={(start) => seekTo(start)}
+              onSeek={(ms) => {
+                const video = videoRef.current
+                if (video) video.currentTime = ms / 1000
+                setCurrentMs(ms)
+              }}
+              onSeekEnd={(ms) => {
+                const item = activeRef.current
+                const [wStart, wEnd] = item
+                  ? trimWindow(item.trimStartMs, item.trimEndMs, item.durationMs)
+                  : [0, Infinity]
+                // Like kadr-crop: outside the window the playhead returns to its start.
+                const target = ms >= wEnd || ms < wStart ? wStart : ms
+                seekTo(target, playing)
+              }}
+            />
+          )}
+
+          <details className="kadr-fold">
+            <summary>
+              <span>Поворот и цвет</span>
+              <small>90° · отражение · яркость</small>
+            </summary>
+            <div className="kadr-fold-body">
+              <div className="kadr-tools">
+                <button
+                  className="kadr-tool"
+                  type="button"
+                  onClick={() =>
+                    patchAdjust({
+                      rotation: (((active.adjust.rotation + 90) % 360) as Adjust['rotation']),
+                    })
+                  }
+                >
+                  ↻ 90°
+                </button>
+                <button
+                  className={`kadr-tool ${active.adjust.flipH ? 'is-on' : ''}`}
+                  type="button"
+                  onClick={() => patchAdjust({ flipH: !active.adjust.flipH })}
+                >
+                  ⇄ Отразить
+                </button>
+                <button
+                  className={`kadr-tool ${active.adjust.flipV ? 'is-on' : ''}`}
+                  type="button"
+                  onClick={() => patchAdjust({ flipV: !active.adjust.flipV })}
+                >
+                  ⇅ Отразить
+                </button>
+                <button
+                  className="kadr-tool"
+                  type="button"
+                  onClick={() =>
+                    updateActive({
+                      adjust: { ...active.adjust, brightness: 1, contrast: 1, saturation: 1 },
+                    })
+                  }
+                >
+                  Цвет по умолчанию
+                </button>
+              </div>
+              {(
+                [
+                  ['Яркость', 'brightness', 0.5, 1.6],
+                  ['Контраст', 'contrast', 0.5, 1.6],
+                  ['Насыщенность', 'saturation', 0, 2],
+                ] as const
+              ).map(([label, key, min, max]) => (
+                <label className="kadr-slider" key={key}>
+                  <span>
+                    {label}
+                    <small>{active.adjust[key].toFixed(2)}</small>
+                  </span>
+                  <input
+                    type="range"
+                    min={min}
+                    max={max}
+                    step={0.01}
+                    value={active.adjust[key]}
+                    onChange={(event) =>
+                      patchAdjust({ [key]: Number(event.target.value) } as Partial<Adjust>)
+                    }
+                  />
+                </label>
+              ))}
+            </div>
+          </details>
+
+          <details className="kadr-fold">
+            <summary>
+              <span>Водяные знаки</span>
+              <small className={marksInFrame.length ? 'kadr-warn' : ''}>
+                {active.scanBusy
+                  ? 'Сканируем…'
+                  : batchScan
+                    ? `Проверяем ${batchScan.done}/${batchScan.total}`
+                    : active.scanned
+                      ? marksInFrame.length
+                        ? `В кадре: ${marksInFrame.length}`
+                        : 'Чисто'
+                      : 'Проверить'}
+              </small>
+            </summary>
+            <div className="kadr-fold-body">
+              <p className="kadr-note">
+                Сканер ищет логотипы и плашки в любой точке кадра. Оранжевые рамки видны на превью и на ленте кадров.
+              </p>
+              <div className="kadr-tools">
+                <button
+                  className="button button-ghost small"
+                  type="button"
+                  disabled={active.scanBusy || !!batchScan}
+                  onClick={() => void scanActive()}
+                >
+                  {active.scanBusy ? 'Сканируем…' : active.scanned ? 'Найти заново' : 'Найти знаки'}
+                </button>
+                {items.length > 1 && (
+                  <button
+                    className="button button-ghost small"
+                    type="button"
+                    disabled={!!batchScan || active.scanBusy}
+                    onClick={() => void scanAll()}
+                  >
+                    {batchScan
+                      ? `Проверяем ${batchScan.done} из ${batchScan.total}…`
+                      : `Проверить все (${items.length})`}
+                  </button>
                 )}
-                <label className="alpha-row kadr-slider-row">
-                  <span>
-                    Начало
-                    <small>{formatTime(active.trimStartMs)}</small>
-                  </span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={Math.max(100, active.durationMs)}
-                    step={50}
-                    value={active.trimStartMs}
-                    onChange={(event) =>
-                      updateActive({
-                        trimStartMs: Math.min(Number(event.target.value), active.trimEndMs - 50),
-                      })
-                    }
-                  />
-                </label>
-                <label className="alpha-row kadr-slider-row">
-                  <span>
-                    Конец
-                    <small>{formatTime(active.trimEndMs)}</small>
-                  </span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={Math.max(100, active.durationMs)}
-                    step={50}
-                    value={active.trimEndMs}
-                    onChange={(event) =>
-                      updateActive({
-                        trimEndMs: Math.max(Number(event.target.value), active.trimStartMs + 50),
-                      })
-                    }
-                  />
-                </label>
-                <label className="alpha-row kadr-slider-row">
-                  <span>
-                    Перемотка
-                    <small>превью идёт под ползунком</small>
-                  </span>
-                  <input
-                    type="range"
-                    min={active.trimStartMs}
-                    max={active.trimEndMs}
-                    step={20}
-                    value={clamp(currentMs, active.trimStartMs, active.trimEndMs)}
-                    onChange={(event) => seekTo(Number(event.target.value))}
-                  />
-                </label>
-              </>
-            )}
-
-            <div className="setting-divider" />
-
-            <div className="setting-label">
-              <span>НАСТРОЙКИ КАДРА</span>
-              <small>Поворот, отражение и цвет применяются к превью и к экспорту.</small>
-            </div>
-            <div className="kadr-tool-row">
-              <button
-                className="chip"
-                type="button"
-                onClick={() =>
-                  patchAdjust({ rotation: (((active.adjust.rotation + 90) % 360) as Adjust['rotation']) })
-                }
-              >
-                ↻ 90°
-              </button>
-              <button
-                className={`chip ${active.adjust.flipH ? 'selected' : ''}`}
-                type="button"
-                onClick={() => patchAdjust({ flipH: !active.adjust.flipH })}
-              >
-                ⇄ Отразить
-              </button>
-              <button
-                className={`chip ${active.adjust.flipV ? 'selected' : ''}`}
-                type="button"
-                onClick={() => patchAdjust({ flipV: !active.adjust.flipV })}
-              >
-                ⇅ Отразить
-              </button>
-              <button
-                className="chip"
-                type="button"
-                onClick={() => {
-                  updateActive({ adjust: { ...active.adjust, brightness: 1, contrast: 1, saturation: 1 } })
-                }}
-              >
-                Цвет по умолчанию
-              </button>
-            </div>
-            {(
-              [
-                ['Яркость', 'brightness', 0.5, 1.6],
-                ['Контраст', 'contrast', 0.5, 1.6],
-                ['Насыщенность', 'saturation', 0, 2],
-              ] as const
-            ).map(([label, key, min, max]) => (
-              <label className="alpha-row kadr-slider-row" key={key}>
-                <span>
-                  {label}
-                  <small>{active.adjust[key].toFixed(2)}</small>
-                </span>
-                <input
-                  type="range"
-                  min={min}
-                  max={max}
-                  step={0.01}
-                  value={active.adjust[key]}
-                  onChange={(event) => patchAdjust({ [key]: Number(event.target.value) } as Partial<Adjust>)}
-                />
-              </label>
-            ))}
-          </section>
-
-          <section className="card">
-            <div className="card-head">
-              <div>
-                <span className="kicker">ЗНАКИ</span>
-                <h2 className="card-title">Поиск водяных знаков и ссылок</h2>
+                <button
+                  className="button button-ghost small"
+                  type="button"
+                  disabled={!active.marks.length}
+                  onClick={cropAwayFromMarks}
+                >
+                  Кадр без знаков
+                </button>
               </div>
-              <span className={`coming-chip ${marksInFrame.length ? '' : 'is-ready'}`}>
-                {marksInFrame.length ? `В КАДРЕ: ${marksInFrame.length}` : 'ЧИСТО'}
-              </span>
+              {active.marks.length > 0 && (
+                <div className="kadr-marks">
+                  {active.marks.map((mark, index) => {
+                    const inside = !excludesMark(ratioActive, mark)
+                    const visible = markVisible(mark, active.kind, currentMs)
+                    return (
+                      <div className="kadr-mark" key={mark.id}>
+                        <button
+                          className="kadr-mark-main"
+                          type="button"
+                          onClick={() => {
+                            if (active.kind === 'video') seekTo(mark.startMs)
+                          }}
+                        >
+                          <b>{index + 1}</b>
+                          <span>
+                            {active.kind === 'video'
+                              ? `${mark.kind === 'static' ? 'Знак' : 'Плашка'} · ${formatTime(mark.startMs)} — ${formatTime(mark.endMs)}`
+                              : 'Знак на фото'}
+                            <small className={inside ? 'kadr-mark-in' : 'kadr-mark-out'}>
+                              {inside ? 'в кадре' : 'вне кадра'}
+                              {active.kind === 'video' && !visible ? ' · не виден сейчас' : ''}
+                            </small>
+                          </span>
+                        </button>
+                        <button
+                          className="button button-ghost small"
+                          type="button"
+                          onClick={() => dismissMark(mark.id)}
+                        >
+                          Не знак
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
             </div>
-            <p className="compact-note">
-              Офлайн-сканер ищет логотипы, надписи и всплывающие плашки по всему кадру, включая
-              центр. Оранжевые рамки с номерами — кандидаты; это подсказка, а не гарантия.
-            </p>
-            <div className="kadr-tool-row">
-              <button
-                className="button button-ghost small"
-                type="button"
-                disabled={active.scanBusy}
-                onClick={() => void scanActive()}
-              >
-                {active.scanBusy ? 'Сканируем…' : active.scanned ? 'Найти заново' : 'Найти знаки'}
-              </button>
-              <button
-                className="button button-ghost small"
-                type="button"
-                disabled={!active.marks.length}
-                onClick={cropAwayFromMarks}
-              >
-                Подобрать кадр без знаков
-              </button>
-            </div>
-            {active.marks.length > 0 && (
-              <div className="kadr-marks">
-                {active.marks.map((mark, index) => {
-                  const inside = !excludesMark(ratioActive, mark)
-                  const visible = markVisible(mark, active.kind, currentMs)
-                  return (
-                    <div className="kadr-mark" key={mark.id}>
-                      <button
-                        className="kadr-mark-main"
-                        type="button"
-                        onClick={() => {
-                          if (active.kind === 'video') seekTo(mark.startMs)
-                        }}
-                      >
-                        <b>{index + 1}</b>
-                        <span>
-                          {active.kind === 'video'
-                            ? `${mark.kind === 'static' ? 'Знак' : 'Плашка'} · ${formatTime(mark.startMs)} — ${formatTime(mark.endMs)}`
-                            : 'Знак на фото'}
-                          <small className={inside ? 'kadr-mark-in' : 'kadr-mark-out'}>
-                            {inside ? 'в кадре' : 'вне кадра'}
-                            {active.kind === 'video' && !visible ? ' · не виден сейчас' : ''}
-                          </small>
-                        </span>
-                      </button>
-                      <button
-                        className="button button-ghost small"
-                        type="button"
-                        onClick={() => dismissMark(mark.id)}
-                      >
-                        Не знак
-                      </button>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </section>
-        </>
+          </details>
+        </section>
       )}
 
-      {items.length > 0 && (
-        <section className="card">
+      {(exporting || finished.length > 0) && (
+        <section className="card" ref={resultsRef}>
           <div className="card-head">
             <div>
-              <span className="kicker">ЭКСПОРТ</span>
+              <span className="kadr-label">Результат</span>
               <h2 className="card-title">Готовые файлы</h2>
             </div>
-            <span className="kicker">{out.width} × {out.height}</span>
+            <span className="kadr-label">
+              {finished.length} из {items.length}
+            </span>
           </div>
-          <p className="compact-note">
-            Фото — JPG. Видео — {pickVideoMime()?.startsWith('video/mp4') ? 'MP4' : 'WebM'} со звуком,
-            рендер идёт в реальном времени по выбранному отрезку.
-          </p>
           {exporting && (
-            <div className="progress" role="img" aria-label={`Экспорт ${exportDone} из ${exportTotal}`}>
-              <span style={{ width: `${exportTotal ? (exportDone / exportTotal) * 100 : 0}%` }} />
+            <div className="kadr-export-row">
+              <div
+                className="progress"
+                role="img"
+                aria-label={`Экспорт ${exportDone} из ${exportTotal}`}
+              >
+                <span
+                  style={{ width: `${exportTotal ? (exportDone / exportTotal) * 100 : 0}%` }}
+                />
+              </div>
+              <small>
+                Экспорт {exportDone} из {exportTotal} · не закрывайте приложение
+              </small>
             </div>
           )}
-          <button
-            className={`button button-primary block ${exporting ? 'kadr-cancel' : ''}`}
-            type="button"
-            onClick={exporting ? cancelExport : () => void exportAll()}
-          >
-            {exporting
-              ? `Остановить экспорт · ${exportDone} из ${exportTotal}`
-              : `Экспортировать ${items.length} ${items.length === 1 ? 'файл' : items.length < 5 ? 'файла' : 'файлов'}`}
-          </button>
+          {readyCount > 0 && (
+            <button
+              className="button button-primary kadr-dl-all"
+              type="button"
+              disabled={zipping}
+              onClick={() => void downloadFinished()}
+            >
+              {zipping
+                ? 'Собираем архив…'
+                : `Скачать все готовые (${readyCount})`}
+            </button>
+          )}
           {finished.length > 0 && (
             <div className="kadr-results">
               {finished.map((item) => (
                 <div className="kadr-result" key={item.id}>
+                  <span className="kadr-result-thumb">
+                    {item.status === 'done' && item.outputUrl ? (
+                      item.kind === 'video' ? (
+                        <video src={item.outputUrl} muted playsInline preload="metadata" />
+                      ) : (
+                        <img src={item.outputUrl} alt="" />
+                      )
+                    ) : (
+                      '!'
+                    )}
+                  </span>
                   <div className="kadr-result-body">
                     <b>{item.outputName ?? item.name}</b>
-                    <small>
+                    <small className={item.status === 'error' ? 'kadr-err' : ''}>
                       {item.status === 'error'
                         ? item.exportError
-                        : `${formatBytes(item.outputSize || 0)}${item.silent ? ' · без звука: браузер не отдал аудиодорожку' : ''}`}
+                        : `${formatBytes(item.outputSize || 0)}${item.silent ? ' · без звука' : ''}`}
                     </small>
                   </div>
                   {item.status === 'done' && item.outputUrl && (
-                    <a className="button button-ghost small" href={item.outputUrl} download={item.outputName}>
+                    <a
+                      className="button button-primary small kadr-dl"
+                      href={item.outputUrl}
+                      download={item.outputName}
+                    >
                       Скачать
                     </a>
                   )}
@@ -1268,7 +1569,44 @@ export default function KadrStudio() {
           )}
         </section>
       )}
+
+      {items.length > 0 && (
+        <div className="kadr-bar">
+          <div className="kadr-bar-inner">
+            {exporting ? (
+              <>
+                <div className="kadr-bar-progress">
+                  <span
+                    style={{ width: `${exportTotal ? (exportDone / exportTotal) * 100 : 0}%` }}
+                  />
+                </div>
+                <button className="kadr-bar-btn is-stop" type="button" onClick={cancelExport}>
+                  Остановить · {exportDone} из {exportTotal}
+                </button>
+              </>
+            ) : (
+              <>
+                <button className="kadr-bar-btn" type="button" onClick={() => void exportAll()}>
+                  {finished.length
+                    ? 'Экспортировать заново'
+                    : `Экспортировать ${items.length} ${pluralFiles(items.length)}`}
+                </button>
+                {finished.length > 0 && (
+                  <button
+                    className="kadr-bar-more"
+                    type="button"
+                    onClick={() =>
+                      resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                    }
+                  >
+                    ↓ Готово · {finished.length}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   )
 }
-

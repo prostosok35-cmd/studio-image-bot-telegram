@@ -360,11 +360,15 @@ function dedupe(marks: Mark[], max: number): Mark[] {
 export function detectPhotoMarks(luma: Uint8Array, w: number, h: number): Mark[] {
   if (luma.length < w * h || w < 24 || h < 24) return []
   const strongEdge = edgeMap(luma, w, h, STRONG_EDGE_THRESHOLD)
-  const boxes = clusterEdges(luma, strongEdge, w, h, true)
-  const marks = boxes.map((box) => {
-    const mark = makeMark(box, w, h, 0, 0, 'static', boxConfidence(box, w, h))
-    return mark
-  })
+  const marks = clusterEdges(luma, strongEdge, w, h, true).map((box) =>
+    makeMark(box, w, h, 0, 0, 'static', boxConfidence(box, w, h)),
+  )
+  // Second pass for a mark over a busy background: skip the isolation test,
+  // but ask for a denser and brighter cluster so the frame stays believable.
+  for (const box of clusterEdges(luma, strongEdge, w, h, false)) {
+    if (box.density < 0.14 || box.brightFraction < 0.18) continue
+    marks.push(makeMark(box, w, h, 0, 0, 'static', boxConfidence(box, w, h) * 0.85))
+  }
   return dedupe(marks, MAX_STATIC)
 }
 
@@ -394,6 +398,16 @@ export function detectVideoMarks(
   const motion = motionSum / (n - 1)
 
   const edges = frames.map((frame) => edgeMap(frame.luma, w, h, STRONG_EDGE_THRESHOLD))
+
+  if (motion < MIN_MOTION) {
+    // Locked-off camera or a still clip: a static overlay looks like a mark
+    // on one still, so reuse the photo pass on the middle frame.
+    const middle = frames[Math.floor(n / 2)]
+    const windowStart = Math.max(0, Math.floor(frames[0].timeMs))
+    for (const mark of detectPhotoMarks(middle.luma, w, h)) {
+      marks.push({ ...mark, startMs: windowStart, endMs: durationMs })
+    }
+  }
 
   // Static pass: edges that stay in the same place through most frames.
   if (motion >= MIN_MOTION) {
@@ -428,7 +442,7 @@ export function detectVideoMarks(
       if (firstVisible < 0) continue
       const startMs =
         firstVisible <= 0
-          ? 0
+          ? Math.max(0, Math.floor(frames[0].timeMs))
           : Math.max(0, Math.floor((frames[firstVisible - 1].timeMs + frames[firstVisible].timeMs) / 2))
       const endMs =
         lastVisible >= n - 1
@@ -482,7 +496,7 @@ export function detectVideoMarks(
     if (coversAll) continue
     const startMs =
       track.first <= 0
-        ? 0
+        ? Math.max(0, Math.floor(frames[0].timeMs))
         : Math.max(0, Math.floor((frames[track.first - 1].timeMs + frames[track.first].timeMs) / 2))
     const endMs =
       track.last >= n - 1

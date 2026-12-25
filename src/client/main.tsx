@@ -47,6 +47,9 @@ type TelegramWebApp = {
   ready?: () => void
   expand?: () => void
   platform?: string
+  // Telegram 7.7+ blocks vertical page swipes on gesture-heavy elements unless
+  // this is called; without it the crop stage swallows every drag.
+  disableVerticalSwipes?: () => void
 }
 declare global {
   interface Window {
@@ -222,6 +225,7 @@ function App() {
     const telegram = window.Telegram?.WebApp
     telegram?.ready?.()
     telegram?.expand?.()
+    telegram?.disableVerticalSwipes?.()
 
     async function start() {
       if (telegram?.initData) {
@@ -693,7 +697,7 @@ function App() {
   const targetOk = Number.isFinite(targetKb) && targetKb >= TARGET_MIN_KB && targetKb <= TARGET_MAX_KB
 
   return (
-    <div className="app-shell" id="top">
+    <div className={`app-shell ${mode === 'kadr' ? 'is-kadr' : ''}`} id="top">
       <div className="app-stars" aria-hidden="true" />
 
       <header className="app-top">
@@ -710,26 +714,25 @@ function App() {
         <section className="intro">
           {mode === 'upscale' ? (
             <>
-              <h1>Локальный апскейл <em>2× и 4×</em></h1>
+              <h1>Апскейл <em>2× и 4×</em></h1>
               <p>
-                Real-CUGAN и Real-ESRGAN считают кадр в этом браузере: изображение не
-                загружается на сервер и не покидает устройство.
+                Real-CUGAN и Real-ESRGAN считают кадр прямо в браузере — изображение не
+                уходит с устройства.
               </p>
             </>
           ) : mode === 'compress' ? (
             <>
               <h1>Сжатие фото <em>локально</em></h1>
               <p>
-                Выберите формат, ширину или нужный размер файла. Предполагаемый размер
-                считаем до обработки. Изображение не покидает устройство.
+                Выберите формат и ширину — примерный размер файла покажем заранее.
               </p>
             </>
           ) : (
             <>
-              <h1>Студия «Кадр»: <em>видео и фото</em></h1>
+              <h1>Студия <em>«Кадр»</em></h1>
               <p>
-                Один шаблон на всю очередь: кадрирование, обрезка по времени, поиск
-                водяных знаков и пакетный экспорт. Всё считается на устройстве.
+                Обрезка видео и фото под один формат: кадрирование, время и пакетный
+                экспорт на устройстве.
               </p>
             </>
           )}
