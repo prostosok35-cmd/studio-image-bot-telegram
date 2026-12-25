@@ -243,17 +243,17 @@ function inTelegramClient(): boolean {
   return webApp.platform !== 'unknown' && webApp.platform !== 'weba'
 }
 
-async function shareBlob(file: File): Promise<'shared' | 'cancelled' | 'unsupported'> {
-  const nav = navigator as ShareNavigator
-  if (typeof nav.share !== 'function' || typeof nav.canShare !== 'function') return 'unsupported'
-  try {
-    if (!nav.canShare({ files: [file] })) return 'unsupported'
-    await nav.share({ files: [file], title: file.name })
-    return 'shared'
-  } catch (reason: unknown) {
-    if (reason instanceof DOMException && reason.name === 'AbortError') return 'cancelled'
-    return 'unsupported'
-  }
+type SaveOutcome = 'shared' | 'downloaded' | 'cancelled' | 'unsupported'
+
+function makeFile(blob: Blob, name: string): File {
+  const fallback = name.endsWith('.mp4')
+    ? 'video/mp4'
+    : name.endsWith('.webm')
+      ? 'video/webm'
+      : name.endsWith('.zip')
+        ? 'application/zip'
+        : 'application/octet-stream'
+  return new File([blob], name, { type: blob.type || fallback })
 }
 
 /** Plain anchor download: works in desktop and mobile browsers. */
@@ -271,20 +271,50 @@ function clickDownload(blob: Blob, name: string) {
 }
 
 /**
- * Saves a finished file. Inside native Telegram clients the share sheet is the
- * reliable way to put a blob video into the phone's gallery or files; an old
- * client or a regular browser falls back to a normal download link.
+ * Starts the native share sheet right inside the tap handler. The browser
+ * needs a fresh tap gesture, so nothing may be awaited before this call.
+ * Returns null when sharing files is not available at all.
  */
-async function saveFile(blob: Blob, name: string): Promise<'shared' | 'downloaded' | 'cancelled'> {
-  if (inTelegramClient()) {
-    const type = blob.type || (name.endsWith('.mp4') ? 'video/mp4' : name.endsWith('.webm') ? 'video/webm' : 'application/octet-stream')
-    const file = new File([blob], name, { type })
-    const shared = await shareBlob(file)
-    if (shared === 'shared') return 'shared'
-    if (shared === 'cancelled') return 'cancelled'
+function startShareOnTap(
+  files: File[],
+): Promise<'shared' | 'cancelled' | 'unsupported'> | null {
+  if (!inTelegramClient()) return null
+  const nav = navigator as ShareNavigator
+  if (typeof nav.share !== 'function' || typeof nav.canShare !== 'function') return null
+  try {
+    if (!nav.canShare({ files })) return null
+  } catch {
+    return null
+  }
+  // The call itself must happen synchronously, before any await.
+  return nav.share({ files, title: files[0]?.name }).then(
+    () => 'shared' as const,
+    (reason: unknown) => {
+      if (reason instanceof DOMException && reason.name === 'AbortError') return 'cancelled' as const
+      return 'unsupported' as const
+    },
+  )
+}
+
+/**
+ * Saves one ready file. Inside native Telegram clients the share sheet is the
+ * way to put a blob into the phone's gallery or files; an old client or a
+ * regular browser falls back to a normal download link.
+ */
+function saveSingle(blob: Blob, name: string): Promise<SaveOutcome> {
+  const file = makeFile(blob, name)
+  const pending = startShareOnTap([file])
+  if (pending) {
+    return pending.then((result) => {
+      if (result === 'unsupported') {
+        clickDownload(blob, name)
+        return 'downloaded' as const
+      }
+      return result
+    })
   }
   clickDownload(blob, name)
-  return 'downloaded'
+  return Promise.resolve('downloaded' as const)
 }
 
 /** Thumbnail for a file kept in Kadr history: a video poster or a photo. */
@@ -1119,7 +1149,7 @@ export default function KadrStudio() {
         const only = ready[0]
         const name = only.outputName ?? only.name
         const blob = await (await fetch(only.outputUrl!)).blob()
-        const result = await saveFile(blob, name)
+        const result = await saveSingle(blob, name)
         setMessage(
           result === 'cancelled'
             ? 'Сохранение отменено.'
@@ -1135,7 +1165,7 @@ export default function KadrStudio() {
         const blob = await (await fetch(ready[index].outputUrl!)).blob()
         files.push({ name: names[index], data: new Uint8Array(await blob.arrayBuffer()) })
       }
-      const result = await saveFile(
+      const result = await saveSingle(
         makeZip(files),
         `kadr-${ready.length}-${pluralFiles(ready.length)}.zip`,
       )
@@ -1167,7 +1197,7 @@ export default function KadrStudio() {
         const name = item.outputName ?? item.name
         setMessage(`Сохраняем ${saved + 1} из ${ready.length}: ${name}`)
         const blob = await (await fetch(item.outputUrl!)).blob()
-        const result = await saveFile(blob, name)
+        const result = await saveSingle(blob, name)
         if (result !== 'cancelled') saved += 1
         if (ready.length > 1) await new Promise((resolve) => setTimeout(resolve, 650))
       }
@@ -1194,7 +1224,7 @@ export default function KadrStudio() {
     setMessage('')
     try {
       const blob = await (await fetch(item.outputUrl)).blob()
-      const result = await saveFile(blob, name)
+      const result = await saveSingle(blob, name)
       setMessage(
         result === 'cancelled'
           ? 'Сохранение отменено.'
@@ -1221,7 +1251,7 @@ export default function KadrStudio() {
         setMessage('Файл не сохранился в памяти устройства. Экспортируйте его заново.')
         return
       }
-      const result = await saveFile(blob, entry.name)
+      const result = await saveSingle(blob, entry.name)
       setMessage(
         result === 'cancelled'
           ? 'Сохранение отменено.'
