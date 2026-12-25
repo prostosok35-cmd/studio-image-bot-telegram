@@ -231,27 +231,9 @@ function markVisible(mark: Mark, kind: 'video' | 'photo', currentMs: number): bo
   return currentMs >= mark.startMs && currentMs <= mark.endMs
 }
 
-type TelegramWebApp = {
-  initData?: string
-  platform?: string
-  downloadFile?: (params: { url: string; file_name: string }, callback: (success: boolean) => void) => void
-}
-type TelegramWindow = Window & { Telegram?: { WebApp?: TelegramWebApp } }
 type ShareNavigator = Navigator & {
   canShare?: (data?: { files?: File[]; title?: string }) => boolean
   share?: (data?: { files?: File[]; title?: string }) => Promise<void>
-}
-
-function getTelegramWebApp(): TelegramWebApp | null {
-  const w = window as unknown as TelegramWindow
-  return w.Telegram?.WebApp ?? null
-}
-
-/** Telegram Web (iframe) blocks file sharing; native clients allow it. */
-function inTelegramClient(): boolean {
-  const webApp = getTelegramWebApp()
-  if (!webApp || !webApp.initData) return false
-  return webApp.platform !== 'unknown' && webApp.platform !== 'weba'
 }
 
 type SaveOutcome = 'shared' | 'downloaded' | 'cancelled' | 'unsupported'
@@ -289,7 +271,6 @@ function clickDownload(blob: Blob, name: string) {
 function startShareOnTap(
   files: File[],
 ): Promise<'shared' | 'cancelled' | 'unsupported'> | null {
-  if (!inTelegramClient()) return null
   const nav = navigator as ShareNavigator
   if (typeof nav.share !== 'function' || typeof nav.canShare !== 'function') return null
   try {
@@ -308,9 +289,7 @@ function startShareOnTap(
 }
 
 /**
- * Saves one ready file. Inside native Telegram clients the share sheet is the
- * way to put a blob into the phone's gallery or files; an old client or a
- * regular browser falls back to a normal download link.
+ * Saves one ready file. Tries Web Share API first; falls back to anchor download.
  */
 function saveSingle(blob: Blob, name: string): Promise<SaveOutcome> {
   const file = makeFile(blob, name)
@@ -318,29 +297,10 @@ function saveSingle(blob: Blob, name: string): Promise<SaveOutcome> {
   if (pending) {
     return pending.then((result) => {
       if (result === 'unsupported') {
-        return tryTelegramDownload(blob, name)
+        clickDownload(blob, name)
+        return 'downloaded' as const
       }
       return result
-    })
-  }
-  return tryTelegramDownload(blob, name)
-}
-
-/** Uses Telegram.WebApp.downloadFile when available, otherwise anchor click. */
-function tryTelegramDownload(blob: Blob, name: string): Promise<SaveOutcome> {
-  const tg = getTelegramWebApp()
-  if (tg && typeof tg.downloadFile === 'function') {
-    const url = URL.createObjectURL(blob)
-    return new Promise<SaveOutcome>((resolve) => {
-      tg.downloadFile!({ url, file_name: name }, (success) => {
-        URL.revokeObjectURL(url)
-        if (success) {
-          resolve('downloaded')
-        } else {
-          clickDownload(blob, name)
-          resolve('downloaded')
-        }
-      })
     })
   }
   clickDownload(blob, name)
