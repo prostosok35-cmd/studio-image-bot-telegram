@@ -67,6 +67,7 @@ type QueueItem = {
   outputUrl?: string
   outputName?: string
   outputSize?: number
+  outputBlob?: Blob
   exportError?: string
   silent?: boolean
 }
@@ -230,15 +231,25 @@ function markVisible(mark: Mark, kind: 'video' | 'photo', currentMs: number): bo
   return currentMs >= mark.startMs && currentMs <= mark.endMs
 }
 
-type TelegramClient = { initData?: string; platform?: string }
+type TelegramWebApp = {
+  initData?: string
+  platform?: string
+  downloadFile?: (params: { url: string; file_name: string }, callback: (success: boolean) => void) => void
+}
+type TelegramWindow = Window & { Telegram?: { WebApp?: TelegramWebApp } }
 type ShareNavigator = Navigator & {
   canShare?: (data?: { files?: File[]; title?: string }) => boolean
   share?: (data?: { files?: File[]; title?: string }) => Promise<void>
 }
+
+function getTelegramWebApp(): TelegramWebApp | null {
+  const w = window as unknown as TelegramWindow
+  return w.Telegram?.WebApp ?? null
+}
+
 /** Telegram Web (iframe) blocks file sharing; native clients allow it. */
 function inTelegramClient(): boolean {
-  const holder = window as unknown as { Telegram?: { WebApp?: TelegramClient } }
-  const webApp = holder.Telegram?.WebApp
+  const webApp = getTelegramWebApp()
   if (!webApp || !webApp.initData) return false
   return webApp.platform !== 'unknown' && webApp.platform !== 'weba'
 }
@@ -307,10 +318,29 @@ function saveSingle(blob: Blob, name: string): Promise<SaveOutcome> {
   if (pending) {
     return pending.then((result) => {
       if (result === 'unsupported') {
-        clickDownload(blob, name)
-        return 'downloaded' as const
+        return tryTelegramDownload(blob, name)
       }
       return result
+    })
+  }
+  return tryTelegramDownload(blob, name)
+}
+
+/** Uses Telegram.WebApp.downloadFile when available, otherwise anchor click. */
+function tryTelegramDownload(blob: Blob, name: string): Promise<SaveOutcome> {
+  const tg = getTelegramWebApp()
+  if (tg && typeof tg.downloadFile === 'function') {
+    const url = URL.createObjectURL(blob)
+    return new Promise<SaveOutcome>((resolve) => {
+      tg.downloadFile!({ url, file_name: name }, (success) => {
+        URL.revokeObjectURL(url)
+        if (success) {
+          resolve('downloaded')
+        } else {
+          clickDownload(blob, name)
+          resolve('downloaded')
+        }
+      })
     })
   }
   clickDownload(blob, name)
@@ -1071,6 +1101,7 @@ export default function KadrStudio() {
             outputUrl: URL.createObjectURL(blob),
             outputName,
             outputSize: blob.size,
+            outputBlob: blob,
           })
           await saveToHistory(item, blob, outputName, size, 'jpg')
         } else {
@@ -1105,6 +1136,7 @@ export default function KadrStudio() {
             outputUrl: URL.createObjectURL(result.blob),
             outputName,
             outputSize: result.blob.size,
+            outputBlob: result.blob,
             silent: result.silent,
           })
           await saveToHistory(item, result.blob, outputName, size, result.extension, endMs - startMs)
@@ -1140,7 +1172,7 @@ export default function KadrStudio() {
 
   /** Saves every finished file: one archive for many files, a direct file for one. */
   async function downloadFinished() {
-    const ready = itemsRef.current.filter((item) => item.status === 'done' && item.outputUrl)
+    const ready = itemsRef.current.filter((item) => item.status === 'done' && item.outputBlob)
     if (!ready.length || zipping) return
     setZipping(true)
     setMessage('')
@@ -1148,8 +1180,7 @@ export default function KadrStudio() {
       if (ready.length === 1) {
         const only = ready[0]
         const name = only.outputName ?? only.name
-        const blob = await (await fetch(only.outputUrl!)).blob()
-        const result = await saveSingle(blob, name)
+        const result = await saveSingle(only.outputBlob!, name)
         setMessage(
           result === 'cancelled'
             ? 'Сохранение отменено.'
@@ -1162,11 +1193,12 @@ export default function KadrStudio() {
       const names = uniqueNames(ready.map((item) => item.outputName ?? item.name))
       const files: { name: string; data: Uint8Array }[] = []
       for (let index = 0; index < ready.length; index += 1) {
-        const blob = await (await fetch(ready[index].outputUrl!)).blob()
+        const blob = ready[index].outputBlob!
         files.push({ name: names[index], data: new Uint8Array(await blob.arrayBuffer()) })
       }
+      const zipBlob = makeZip(files)
       const result = await saveSingle(
-        makeZip(files),
+        zipBlob,
         `kadr-${ready.length}-${pluralFiles(ready.length)}.zip`,
       )
       setMessage(
@@ -1187,7 +1219,7 @@ export default function KadrStudio() {
 
   /** One button, many files: saves them one after another with a short pause. */
   async function downloadSequential() {
-    const ready = itemsRef.current.filter((item) => item.status === 'done' && item.outputUrl)
+    const ready = itemsRef.current.filter((item) => item.status === 'done' && item.outputBlob)
     if (!ready.length || sequence) return
     setSequence(true)
     setMessage('')
@@ -1196,8 +1228,7 @@ export default function KadrStudio() {
       for (const item of ready) {
         const name = item.outputName ?? item.name
         setMessage(`Сохраняем ${saved + 1} из ${ready.length}: ${name}`)
-        const blob = await (await fetch(item.outputUrl!)).blob()
-        const result = await saveSingle(blob, name)
+        const result = await saveSingle(item.outputBlob!, name)
         if (result !== 'cancelled') saved += 1
         if (ready.length > 1) await new Promise((resolve) => setTimeout(resolve, 650))
       }
@@ -1218,13 +1249,12 @@ export default function KadrStudio() {
   }
 
   async function downloadOne(item: QueueItem) {
-    if (!item.outputUrl || savingId) return
+    if (!item.outputBlob || savingId) return
     const name = item.outputName ?? item.name
     setSavingId(item.id)
     setMessage('')
     try {
-      const blob = await (await fetch(item.outputUrl)).blob()
-      const result = await saveSingle(blob, name)
+      const result = await saveSingle(item.outputBlob, name)
       setMessage(
         result === 'cancelled'
           ? 'Сохранение отменено.'
