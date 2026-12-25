@@ -14,6 +14,12 @@ export type HistoryItem = {
   kind?: 'anime' | 'photo'
   /** False for records saved before result images were kept on the device. */
   hasFile?: boolean
+  /** Which tool made the file; older records are upscale results. */
+  tool?: 'upscale' | 'compress' | 'kadr'
+  /** Kadr can save videos as well as photos. */
+  mediaKind?: 'photo' | 'video'
+  /** Length of a saved video clip after trimming, in ms. */
+  durationMs?: number
 }
 
 export const HISTORY_LIMIT = 20

@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react'
 import { formatBytes } from '../ai/spec'
 import {
+  addHistory,
+  HISTORY_LIMIT,
+  loadHistory,
+  readHistoryFile,
+  type HistoryItem,
+} from '../history'
+import {
   cropOnDisplay,
   cropPixels,
   cropRect,
@@ -223,6 +230,89 @@ function markVisible(mark: Mark, kind: 'video' | 'photo', currentMs: number): bo
   return currentMs >= mark.startMs && currentMs <= mark.endMs
 }
 
+type TelegramClient = { initData?: string; platform?: string }
+type ShareNavigator = Navigator & {
+  canShare?: (data?: { files?: File[]; title?: string }) => boolean
+  share?: (data?: { files?: File[]; title?: string }) => Promise<void>
+}
+/** Telegram Web (iframe) blocks file sharing; native clients allow it. */
+function inTelegramClient(): boolean {
+  const holder = window as unknown as { Telegram?: { WebApp?: TelegramClient } }
+  const webApp = holder.Telegram?.WebApp
+  if (!webApp || !webApp.initData) return false
+  return webApp.platform !== 'unknown' && webApp.platform !== 'weba'
+}
+
+async function shareBlob(file: File): Promise<'shared' | 'cancelled' | 'unsupported'> {
+  const nav = navigator as ShareNavigator
+  if (typeof nav.share !== 'function' || typeof nav.canShare !== 'function') return 'unsupported'
+  try {
+    if (!nav.canShare({ files: [file] })) return 'unsupported'
+    await nav.share({ files: [file], title: file.name })
+    return 'shared'
+  } catch (reason: unknown) {
+    if (reason instanceof DOMException && reason.name === 'AbortError') return 'cancelled'
+    return 'unsupported'
+  }
+}
+
+/** Plain anchor download: works in desktop and mobile browsers. */
+function clickDownload(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  link.rel = 'noopener'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  // The browser needs the URL until the download starts.
+  setTimeout(() => URL.revokeObjectURL(url), 120_000)
+}
+
+/**
+ * Saves a finished file. Inside native Telegram clients the share sheet is the
+ * reliable way to put a blob video into the phone's gallery or files; an old
+ * client or a regular browser falls back to a normal download link.
+ */
+async function saveFile(blob: Blob, name: string): Promise<'shared' | 'downloaded' | 'cancelled'> {
+  if (inTelegramClient()) {
+    const type = blob.type || (name.endsWith('.mp4') ? 'video/mp4' : name.endsWith('.webm') ? 'video/webm' : 'application/octet-stream')
+    const file = new File([blob], name, { type })
+    const shared = await shareBlob(file)
+    if (shared === 'shared') return 'shared'
+    if (shared === 'cancelled') return 'cancelled'
+  }
+  clickDownload(blob, name)
+  return 'downloaded'
+}
+
+/** Thumbnail for a file kept in Kadr history: a video poster or a photo. */
+function KadrHistoryThumb({ id, hasFile, video }: { id: string; hasFile?: boolean; video?: boolean }) {
+  const [url, setUrl] = useState('')
+  useEffect(() => {
+    if (!hasFile) {
+      setUrl('')
+      return
+    }
+    let live = true
+    let created = ''
+    void readHistoryFile(id)
+      .then((blob) => {
+        if (!blob || !live) return
+        created = URL.createObjectURL(blob)
+        setUrl(created)
+      })
+      .catch(() => undefined)
+    return () => {
+      live = false
+      if (created) URL.revokeObjectURL(created)
+    }
+  }, [id, hasFile])
+  if (!url) return <span className="kadr-tile-blank">{video ? '▶' : '!'}</span>
+  return video ? <video src={url} muted playsInline preload="metadata" /> : <img src={url} alt="" />
+}
+
 export default function KadrStudio() {
   const initial = useMemo(loadTemplate, [])
   const [sizeText, setSizeText] = useState(initial.sizeText)
@@ -240,6 +330,9 @@ export default function KadrStudio() {
   const [exportDone, setExportDone] = useState(0)
   const [exportTotal, setExportTotal] = useState(0)
   const [zipping, setZipping] = useState(false)
+  const [sequence, setSequence] = useState(false)
+  const [savingId, setSavingId] = useState<string | null>(null)
+  const [kadrHistory, setKadrHistory] = useState<HistoryItem[]>([])
   // Gesture hint on the stage; it disappears after the first drag.
   const [showHint, setShowHint] = useState(true)
   const resultsRef = useRef<HTMLElement>(null)
@@ -277,6 +370,19 @@ export default function KadrStudio() {
   itemsRef.current = items
   activeRef.current = active
   currentMsRef.current = currentMs
+
+  async function refreshKadrHistory() {
+    try {
+      const all = await loadHistory()
+      setKadrHistory(all.filter((entry) => entry.tool === 'kadr'))
+    } catch {
+      // History is optional: exports still work without IndexedDB.
+    }
+  }
+
+  useEffect(() => {
+    void refreshKadrHistory()
+  }, [])
 
   useEffect(() => {
     setShowHint(true)
@@ -857,6 +963,37 @@ export default function KadrStudio() {
     setMessage('Кадр подобран в обход знаков.')
   }
 
+  /** Keeps every finished export in IndexedDB so it can be saved later. */
+  async function saveToHistory(
+    source: QueueItem,
+    blob: Blob,
+    name: string,
+    size: Size,
+    format: string,
+    durationMs?: number,
+  ) {
+    try {
+      const record: HistoryItem = {
+        id: makeId(),
+        name,
+        date: new Date().toISOString(),
+        sourceWidth: source.width,
+        sourceHeight: source.height,
+        resultWidth: size.width,
+        resultHeight: size.height,
+        scale: 1,
+        format,
+        engine: 'kadr',
+        tool: 'kadr',
+        mediaKind: durationMs === undefined ? 'photo' : 'video',
+        durationMs,
+      }
+      await addHistory(record, blob)
+    } catch {
+      // Full device storage must not break the export itself.
+    }
+  }
+
   async function exportAll() {
     const queue = itemsRef.current
     if (!queue.length || exporting) return
@@ -897,13 +1034,15 @@ export default function KadrStudio() {
           })
           const old = itemsRef.current.find((entry) => entry.id === item.id)?.outputUrl
           if (old) URL.revokeObjectURL(old)
+          const outputName = `${fileBase(item.name)}-${size.width}x${size.height}.jpg`
           updateItem(item.id, {
             status: 'done',
             progress: 1,
             outputUrl: URL.createObjectURL(blob),
-            outputName: `${fileBase(item.name)}-${size.width}x${size.height}.jpg`,
+            outputName,
             outputSize: blob.size,
           })
+          await saveToHistory(item, blob, outputName, size, 'jpg')
         } else {
           if (!mime) throw new Error('Браузер не умеет записывать видео (MediaRecorder недоступен).')
           const [startMs, endMs] = trimWindow(item.trimStartMs, item.trimEndMs, item.durationMs)
@@ -929,14 +1068,16 @@ export default function KadrStudio() {
           })
           const old = itemsRef.current.find((entry) => entry.id === item.id)?.outputUrl
           if (old) URL.revokeObjectURL(old)
+          const outputName = `${fileBase(item.name)}-${size.width}x${size.height}.${result.extension}`
           updateItem(item.id, {
             status: 'done',
             progress: 1,
             outputUrl: URL.createObjectURL(result.blob),
-            outputName: `${fileBase(item.name)}-${size.width}x${size.height}.${result.extension}`,
+            outputName,
             outputSize: result.blob.size,
             silent: result.silent,
           })
+          await saveToHistory(item, result.blob, outputName, size, result.extension, endMs - startMs)
         }
         done += 1
         setExportDone(done)
@@ -953,7 +1094,13 @@ export default function KadrStudio() {
       }
     }
     setExporting(false)
-    setMessage(abortRef.current ? 'Экспорт остановлен. Готовые файлы остались ниже.' : '')
+    void refreshKadrHistory()
+    if (abortRef.current) setMessage('Экспорт остановлен. Готовые файлы остались ниже.')
+    else if (done > 0)
+      setMessage(
+        `Готово файлов: ${done}. Они сохранены в истории ниже — скачать можно по одному, по очереди или архивом.`,
+      )
+    else setMessage('')
     if (!abortRef.current)
       setTimeout(
         () => resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
@@ -967,23 +1114,19 @@ export default function KadrStudio() {
     if (!ready.length || zipping) return
     setZipping(true)
     setMessage('')
-    const save = (blob: Blob, name: string) => {
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = name
-      document.body.appendChild(link)
-      link.click()
-      link.remove()
-      // The browser needs the URL until the download starts.
-      setTimeout(() => URL.revokeObjectURL(url), 60_000)
-    }
     try {
       if (ready.length === 1) {
         const only = ready[0]
+        const name = only.outputName ?? only.name
         const blob = await (await fetch(only.outputUrl!)).blob()
-        save(blob, only.outputName ?? only.name)
-        setMessage('Файл сохранён.')
+        const result = await saveFile(blob, name)
+        setMessage(
+          result === 'cancelled'
+            ? 'Сохранение отменено.'
+            : result === 'shared'
+              ? 'Файл передан в меню сохранения.'
+              : `Скачивание началось: ${name}`,
+        )
         return
       }
       const names = uniqueNames(ready.map((item) => item.outputName ?? item.name))
@@ -992,14 +1135,106 @@ export default function KadrStudio() {
         const blob = await (await fetch(ready[index].outputUrl!)).blob()
         files.push({ name: names[index], data: new Uint8Array(await blob.arrayBuffer()) })
       }
-      save(makeZip(files), `kadr-${ready.length}-${pluralFiles(ready.length)}.zip`)
-      setMessage(`Архив с файлами: ${ready.length}. Скачивание началось.`)
+      const result = await saveFile(
+        makeZip(files),
+        `kadr-${ready.length}-${pluralFiles(ready.length)}.zip`,
+      )
+      setMessage(
+        result === 'cancelled'
+          ? 'Сохранение отменено.'
+          : result === 'shared'
+            ? `Архив с файлами: ${ready.length}. Передан в меню сохранения.`
+            : `Архив с файлами: ${ready.length}. Скачивание началось.`,
+      )
     } catch (reason) {
       setMessage(
         reason instanceof Error ? `Не удалось собрать архив: ${reason.message}` : 'Не удалось собрать архив',
       )
     } finally {
       setZipping(false)
+    }
+  }
+
+  /** One button, many files: saves them one after another with a short pause. */
+  async function downloadSequential() {
+    const ready = itemsRef.current.filter((item) => item.status === 'done' && item.outputUrl)
+    if (!ready.length || sequence) return
+    setSequence(true)
+    setMessage('')
+    let saved = 0
+    try {
+      for (const item of ready) {
+        const name = item.outputName ?? item.name
+        setMessage(`Сохраняем ${saved + 1} из ${ready.length}: ${name}`)
+        const blob = await (await fetch(item.outputUrl!)).blob()
+        const result = await saveFile(blob, name)
+        if (result !== 'cancelled') saved += 1
+        if (ready.length > 1) await new Promise((resolve) => setTimeout(resolve, 650))
+      }
+      setMessage(
+        saved
+          ? `Сохранено по очереди: ${saved} из ${ready.length}. Если браузер спросил разрешение на загрузки — нажмите «Разрешить».`
+          : 'Сохранение отменено.',
+      )
+    } catch (reason) {
+      setMessage(
+        reason instanceof Error
+          ? `Не удалось сохранить файлы: ${reason.message}`
+          : 'Не удалось сохранить файлы',
+      )
+    } finally {
+      setSequence(false)
+    }
+  }
+
+  async function downloadOne(item: QueueItem) {
+    if (!item.outputUrl || savingId) return
+    const name = item.outputName ?? item.name
+    setSavingId(item.id)
+    setMessage('')
+    try {
+      const blob = await (await fetch(item.outputUrl)).blob()
+      const result = await saveFile(blob, name)
+      setMessage(
+        result === 'cancelled'
+          ? 'Сохранение отменено.'
+          : result === 'shared'
+            ? 'Файл передан в меню сохранения.'
+            : `Скачивание началось: ${name}`,
+      )
+    } catch (reason) {
+      setMessage(
+        reason instanceof Error ? `Не удалось скачать файл: ${reason.message}` : 'Не удалось скачать файл',
+      )
+    } finally {
+      setSavingId(null)
+    }
+  }
+
+  async function downloadHistoryItem(entry: HistoryItem) {
+    if (savingId) return
+    setSavingId(entry.id)
+    setMessage('')
+    try {
+      const blob = await readHistoryFile(entry.id)
+      if (!blob) {
+        setMessage('Файл не сохранился в памяти устройства. Экспортируйте его заново.')
+        return
+      }
+      const result = await saveFile(blob, entry.name)
+      setMessage(
+        result === 'cancelled'
+          ? 'Сохранение отменено.'
+          : result === 'shared'
+            ? 'Файл передан в меню сохранения.'
+            : `Скачивание началось: ${entry.name}`,
+      )
+    } catch (reason) {
+      setMessage(
+        reason instanceof Error ? `Не удалось скачать файл: ${reason.message}` : 'Не удалось скачать файл',
+      )
+    } finally {
+      setSavingId(null)
     }
   }
 
@@ -1520,16 +1755,30 @@ export default function KadrStudio() {
             </div>
           )}
           {readyCount > 0 && (
-            <button
-              className="button button-primary kadr-dl-all"
-              type="button"
-              disabled={zipping}
-              onClick={() => void downloadFinished()}
-            >
-              {zipping
-                ? 'Собираем архив…'
-                : `Скачать все готовые (${readyCount})`}
-            </button>
+            <div className="kadr-dl-row">
+              <button
+                className="button button-primary kadr-dl-all"
+                type="button"
+                disabled={zipping || sequence}
+                onClick={() => void downloadFinished()}
+              >
+                {zipping
+                  ? 'Собираем архив…'
+                  : readyCount === 1
+                    ? 'Скачать готовый файл'
+                    : `Скачать архивом (${readyCount})`}
+              </button>
+              {readyCount > 1 && (
+                <button
+                  className="button button-ghost kadr-dl-all"
+                  type="button"
+                  disabled={sequence || zipping}
+                  onClick={() => void downloadSequential()}
+                >
+                  {sequence ? 'Сохраняем по очереди…' : `Скачать по очереди (${readyCount})`}
+                </button>
+              )}
+            </div>
           )}
           {finished.length > 0 && (
             <div className="kadr-results">
@@ -1555,18 +1804,75 @@ export default function KadrStudio() {
                     </small>
                   </div>
                   {item.status === 'done' && item.outputUrl && (
-                    <a
+                    <button
                       className="button button-primary small kadr-dl"
-                      href={item.outputUrl}
-                      download={item.outputName}
+                      type="button"
+                      disabled={savingId === item.id}
+                      onClick={() => void downloadOne(item)}
                     >
-                      Скачать
-                    </a>
+                      {savingId === item.id ? '…' : 'Скачать'}
+                    </button>
                   )}
                 </div>
               ))}
             </div>
           )}
+        </section>
+      )}
+
+      {kadrHistory.length > 0 && (
+        <section className="card">
+          <div className="card-head">
+            <div>
+              <span className="kadr-label">История</span>
+              <h2 className="card-title">Сохранённые файлы</h2>
+            </div>
+            <span className="kadr-label">
+              {kadrHistory.length} из {HISTORY_LIMIT}
+            </span>
+          </div>
+          <p className="kadr-hist-note">
+            Готовые файлы «Кадра» остаются в памяти этого устройства. Здесь их можно скачать
+            ещё раз, даже после закрытия приложения.
+          </p>
+          <div className="kadr-results">
+            {kadrHistory.map((entry) => (
+              <div className="kadr-result" key={entry.id}>
+                <span className="kadr-result-thumb">
+                  <KadrHistoryThumb
+                    id={entry.id}
+                    hasFile={entry.hasFile}
+                    video={entry.mediaKind === 'video'}
+                  />
+                </span>
+                <div className="kadr-result-body">
+                  <b>{entry.name}</b>
+                  <small>
+                    {entry.resultWidth}×{entry.resultHeight} ·{' '}
+                    {entry.mediaKind === 'video'
+                      ? `видео ${formatTime(entry.durationMs || 0)}`
+                      : 'фото'}{' '}
+                    · {new Date(entry.date).toLocaleString('ru-RU')}
+                  </small>
+                  {!entry.hasFile && (
+                    <small className="kadr-err">
+                      Файл не поместился в память устройства — скачайте его сразу после экспорта.
+                    </small>
+                  )}
+                </div>
+                {entry.hasFile && (
+                  <button
+                    className="button button-ghost small kadr-dl"
+                    type="button"
+                    disabled={savingId === entry.id}
+                    onClick={() => void downloadHistoryItem(entry)}
+                  >
+                    {savingId === entry.id ? '…' : 'Скачать'}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
         </section>
       )}
 

@@ -353,7 +353,13 @@ export async function exportVideo(options: VideoExportOptions): Promise<VideoExp
     }
 
     recorder.start(120)
-    await video.play()
+    try {
+      await video.play()
+    } catch {
+      // Mobile browsers block autoplay with sound; muted playback still records.
+      video.muted = true
+      await video.play()
+    }
     let cancelled = false
     const durationMs = Math.max(1, (endSec - startSec) * 1000)
 

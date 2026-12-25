@@ -232,15 +232,18 @@ export default function TrimTimeline({
             <span className="ktrim-time is-end" style={{ left: pct(endMs) }}>
               {formatTime(endMs)}
             </span>
+            <span className="ktrim-len" style={{ left: pct(startMs + span / 2) }}>
+              Останется {formatTime(span)}
+            </span>
           </>
         ) : (
           <span className="ktrim-time is-mid" style={{ left: pct(startMs + span / 2) }}>
-            {formatTime(startMs)}–{formatTime(endMs)}
+            {formatTime(startMs)}–{formatTime(endMs)} · {formatTime(span)}
           </span>
         )}
       </div>
       <p className="ktrim-hint">
-        Ползунок — листать · жёлтые ручки — обрезать · оранжевые рамки на ленте — найденные знаки
+        Ползунок — листать · жёлтые ручки — обрезать · «Останется» — длина отрезка после обрезки
       </p>
     </div>
   )

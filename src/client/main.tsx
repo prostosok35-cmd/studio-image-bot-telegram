@@ -252,7 +252,10 @@ function App() {
     }
 
     void start()
-    void loadHistory().then((items) => live && setHistory(items))
+    // Kadr keeps its own history list inside its tab, with video previews.
+    void loadHistory().then(
+      (items) => live && setHistory(items.filter((item) => item.tool !== 'kadr')),
+    )
     return () => {
       live = false
     }
